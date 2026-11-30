@@ -611,6 +611,7 @@ grep -n "Documents/code" ~/.bash_profile                                 # 期�
 
 # B. 服务与实例（3 个 job：app / index / probe）
 ls ~/Library/LaunchAgents/com.jigger.everythingsearch.*.plist | grep -vc '\.bak'   # 期望 3
+launchctl list | grep -c everythingsearch                               # 期望 3（探针/索引空闲时也列出）
 launchctl print "gui/$(id -u)/com.jigger.everythingsearch.app.$SUF" | grep state    # 期望 running
 curl -s 127.0.0.1:8000/api/health                                       # ok:true + storage.status=ok
 lsof -nP -iTCP:3080 -sTCP:LISTEN                                        # dsh web 正常
@@ -714,7 +715,11 @@ tail -20 ~/Library/Logs/EverythingSearch/index_$(date +%F).log
 4. **旧实例在 launchd 的 `disabled services` 表里留有 `=> enabled` 记录。**
    这是 override 数据库的残留（不是已加载的 job），`launchctl list` 里看不到、也不占资源；清它需要改系统受保护文件，收益为零，**保留不动**。验收以"plist 文件数 = 3 且 `launchctl print` 里 `state = running`"为准，不要再用 `grep -c com.jigger.everythingsearch`（会把残留记录算进去，得出 4 这种误导性数字）。
 
-### 7.3 当前运行态（2026-11-30 18:30）
+### 7.3 当前运行态（2026-11-30 18:40，已核对）
+
+> 核对方式：`launchctl list | grep -c everythingsearch` = **3**；`launchctl print gui/$(id -u)/com.jigger.everythingsearch.probe.<后缀>` 显示 `runs = 13`、`last exit code = 0`。
+> 注意：在 AI 代理的受限沙箱里 `launchctl list` 会返回空（`launchctl print` 正常），验证时需在真实终端执行。
+
 
 | 组件 | 状态 |
 |---|---|
