@@ -224,6 +224,7 @@ Runtime settings come from repository-root `config.py`; unset values use safe de
 | ------------------------------ | ---------------------------------------------- | --------------------------------------------------------------------------------------------------- |
 | `MY_API_KEY`                   | empty string                                 | Alibaba Tongyi DashScope API key; set in `config.py` only                                           |
 | `TARGET_DIR`                   | `/path/to/documents` or `["/path1", "/path2"]` | Root directory or list of roots to index                                                            |
+| `INDEX_EXCLUDE_DIRS`           | `["node_modules","dist","build","target","vendor",...]` | Directory names skipped entirely while scanning (dependency/build output)                  |
 | `ENABLE_MWEB`                  | `False` / `True`                               | One-switch seamless built-in MWeb note integration; when on, the system takes over automatic export |
 | `MWEB_LIBRARY_PATH`            | Default macOS library path                     | MWeb main database directory (optional override)                                                    |
 | `MWEB_DIR`                     | `data/mweb_export`                             | Managed export landing zone for MWeb notes                                                          |
@@ -440,7 +441,7 @@ Routes:
 - `GET /api/search?q=...&source=all|file|mweb` — direct search (optional `date_field` / `date_from` / `date_to` / `limit=1..200`; **no** LLM intent)  
 - `POST /api/search/nl` — NL search: DashScope intent JSON → `SearchService.search` (optional `exact_focus`); requires API key and reachable model endpoint  
 - `POST /api/search/interpret`, `POST /api/search/interpret/stream` — short “smart interpretation” over the current hit list; requires API key; per-IP rate limits apply  
-- `GET /api/health` — health payload; if `vectordb.status` is not `"ok"`, top-level `ok` is strictly `false` for monitoring consistency  
+- `GET /api/health` — health payload; if `vectordb.status` or `storage.status` is not `"ok"`, top-level `ok` is `false` and the endpoint returns **HTTP 503** (200 when healthy) so the external probe and launchd can tell "process up" from "actually usable". The `storage` section carries `free_bytes`, `dataless_files`, and `sparse_readable`.  
 - `POST /api/cache/clear` — clear **in-memory** search cache  
 - `GET /api/file/read?filepath=...` — read text from a file **under indexed roots**  
 - `GET /api/file/download?filepath=...` — download a file **under indexed roots**  

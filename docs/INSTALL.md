@@ -130,6 +130,7 @@ sudo nano /etc/hosts
 | 配置项 | 默认值 | 说明 |
 | --- | --- | --- |
 | `ENABLE_MWEB` | `False` | 是否启用 MWeb 导出与索引 |
+| `INDEX_EXCLUDE_DIRS` | `["node_modules","dist","build","target","vendor","__pycache__",".venv","venv",".next",".cache"]` | 扫描时整目录跳过的名字（依赖与构建产物）；隐藏目录始终跳过 |
 | `MWEB_LIBRARY_PATH` | macOS 默认路径 | 仅在 MWeb 安装位置非标准时覆盖 |
 | `MWEB_DIR` | `data/mweb_export` | MWeb 导出落地区 |
 | `SPARSE_TOP_K` | `120` | SQLite FTS5 稀疏检索候选数量 |
@@ -155,14 +156,28 @@ sudo nano /etc/hosts
 这个脚本会（**多实例**：同一台 Mac 上不同安装目录可同时常驻，互不覆盖 plist）：
 
 - 按安装目录绝对路径的 SHA-256 **前 12 位**生成实例后缀，写入 `scripts/.launchd_instance` 与 `scripts/.launchd_instance.mk`（供 `run_app.sh`、`Makefile` 解析）
-- 在**本仓库** `scripts/` 下生成 `launchd_app_wrapper.sh`、`launchd_index_wrapper.sh`（launchd 通过 `/bin/bash` 执行，再 `cd` 到安装目录，避免 plist 直接指向受 TCC 限制的路径）
-- 写入 `~/Library/LaunchAgents/com.jigger.everythingsearch.app.<后缀>.plist` 与 `com.jigger.everythingsearch.index.<后缀>.plist`（Label 与文件名一致）
+- 从 `scripts/launchd/*.sh` 模板复制三个 wrapper 到**本仓库** `scripts/`：`launchd_app_wrapper.sh`、`launchd_index_wrapper.sh`、`launchd_probe_wrapper.sh`（launchd 通过 `/bin/bash` 执行；wrapper 自解析安装目录，仓库搬迁后重跑本脚本即可对齐）
+- 写入三个 plist（Label 与文件名一致）：
+  - `com.jigger.everythingsearch.app.<后缀>.plist`：搜索服务
+  - `com.jigger.everythingsearch.index.<后缀>.plist`：定时增量索引
+  - `com.jigger.everythingsearch.probe.<后缀>.plist`：外部健康探针
+- 自动清理**入口已失效的僵尸实例**与旧版固定 Label（`com.jigger.everythingsearch.app.plist` / `com.jigger.everythingsearch.plist`）
 
 调度行为：
 
-- 搜索服务使用 `RunAtLoad + KeepAlive`
-- 定时索引使用 `RunAtLoad + StartInterval`
-- 默认间隔是 `1800` 秒，即约每 30 分钟执行一次
+- 搜索服务：`RunAtLoad + KeepAlive`，`ThrottleInterval=30`（崩溃退避）、`ExitTimeOut=20`
+- 定时索引：`RunAtLoad + StartInterval=1800`（约每 30 分钟）
+- 健康探针：`RunAtLoad + StartInterval=60`（每 60 秒），服务不可用/恢复时弹桌面通知
+- 日志统一落在 `~/Library/Logs/EverythingSearch/`（`app_launcher_*.log`、`index_*.log`、`probe_*.log`、`*_launchd.err.log`），探针顺带清理 14/30 天前的旧日志
+
+也可只安装部分任务：
+
+```bash
+./scripts/install_launchd_wrappers.sh --only app   # 搜索服务 + 探针
+./scripts/install_launchd_wrappers.sh --only index # 仅定时索引
+```
+
+> 探针的告警走 `osascript` 桌面通知；首次安装后可在「系统设置 → 通知」里允许通知，否则告警只写入 `probe_*.log`。
 
 仓库中的 [`scripts/launchd/`](../scripts/launchd/) 仅提供**旧版单实例**参考模板；当前推荐以 `install.sh` 或本脚本生成的 plist 为准。
 
@@ -171,7 +186,7 @@ sudo nano /etc/hosts
 macOS TCC 注意事项：
 
 - plist 的 `ProgramArguments` 指向 `/bin/bash` + 仓库内 wrapper；wrapper 再进入安装目录写日志、启动 gunicorn
-- 日志与进程工作目录仍在各实例自己的 `APP_DIR/logs` 下
+- 应用自身日志（gunicorn 访问/错误日志）仍在各实例自己的 `APP_DIR/logs` 下；启动自检与索引/探针日志在 `~/Library/Logs/EverythingSearch`
 
 ### ⚠️ 完全磁盘访问授权（必读）
 
@@ -294,7 +309,7 @@ caffeinate -i ./venv/bin/python -m everythingsearch.incremental --full --keep-em
   5. **完整文件名带扩展名仍搜不到（v2.3.4 及更早）**：旧版会把 `.` 当作 FTS 必命中 token，输入 `报告.pdf` 这类完整文件名可能 0 结果；升级到 v2.3.5+ 或改用不含扩展名的关键词搜索。
   6. **同一文件在结果里出现两次（v2.3.4 及更早）**：多见于自 v1.x 升级、Chroma 中 `file_id` 不稳定的旧数据；v2.3.5+ 已按物理路径去重，全量重建索引可彻底对齐 `file_id`。
 - **安装时报 `error: externally-managed-environment`**：请使用项目虚拟环境中的 pip，而不是系统 pip。
-- **launchd 启动持续失败**：重新执行 `./scripts/install_launchd_wrappers.sh`，并确认生成的 wrapper 路径存在。
+- **launchd 启动持续失败**：先看 `~/Library/Logs/EverythingSearch/app_launcher_*.log` 里的 `FATAL[..]` 行——`78` 是位置/解释器/配置问题（例如仓库仍放在 iCloud 的 `~/Documents` 下），`75` 是关键文件不可读或 `data/` 有 dataless 文件（`brctl download` 或迁出同步目录），`74` 是磁盘余量不足 2GB。修好后执行 `./scripts/install_launchd_wrappers.sh` 或 `./scripts/run_app.sh restart`。
 - **这台机器没有 DashScope Key**：索引无法生成向量，浏览器智能搜索会关闭；首页会退回到仅调用 `GET /api/search` 的模式。
 
 ## 八、文件清单
@@ -302,7 +317,7 @@ caffeinate -i ./venv/bin/python -m everythingsearch.incremental --full --keep-em
 | 文件或路径 | 用途 |
 | --- | --- |
 | `scripts/install.sh` | 交互式安装脚本 |
-| `scripts/install_launchd_wrappers.sh` | 生成 launchd wrapper 和 plist |
+| `scripts/install_launchd_wrappers.sh` | 生成 launchd wrapper 和 plist（app / index / probe，支持 `--only`） |
 | `scripts/run_app.sh` | 搜索服务生命周期管理 |
 | `docs/PROJECT_MANUAL.md` | 技术手册 |
 | `docs/NL_SEARCH_AND_WEB_UI.md` | NL 搜索行为说明 |
@@ -314,8 +329,11 @@ caffeinate -i ./venv/bin/python -m everythingsearch.incremental --full --keep-em
 | `everythingsearch/request_validation.py` | 请求解析与输入校验 |
 | `everythingsearch/infra/` | 设置、限流、日志相关基础设施 |
 | `scripts/launchd/*.plist` | launchd 参考模板 |
-| `scripts/launchd_app_wrapper.sh` | 安装/脚本生成后的应用启动 wrapper（gitignore） |
-| `scripts/launchd_index_wrapper.sh` | 安装/脚本生成后的增量索引 wrapper（gitignore） |
+| `scripts/launchd/*.sh` | wrapper 模板（启动自检 / 索引留证 / 健康探针），安装脚本的唯一事实来源 |
+| `scripts/launchd_app_wrapper.sh` | 安装后生成的应用启动 wrapper（gitignore） |
+| `scripts/launchd_index_wrapper.sh` | 安装后生成的增量索引 wrapper（gitignore） |
+| `scripts/launchd_probe_wrapper.sh` | 安装后生成的健康探针 wrapper（gitignore） |
+| `~/Library/Logs/EverythingSearch/` | 启动自检、索引、探针日志与探针状态文件 |
 
 版本与变更记录见 [GitHub Releases](https://github.com/jiggersong/everythingsearch/releases)。
 

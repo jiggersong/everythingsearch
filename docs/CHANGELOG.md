@@ -2,6 +2,27 @@
 
 [English](CHANGELOG.en.md) | [中文](CHANGELOG.md)
 
+## [2.5.8] - 2026-11-30
+
+### 稳定性（2026-11-20 服务不可用事故整改）
+
+- **启动自检**：launchd 启动入口在拉起 gunicorn 之前校验安装位置（不得位于 iCloud 同步 / TCC 保护目录）、解释器、关键源码可读、`data/` 无 dataless 文件、磁盘余量 ≥ 2GB；失败时以 `FATAL[74/75/78] + 处置建议` 写一行日志（此前只剩埋在 10MB 日志里的 traceback）。
+- **索引留证**：增量索引 wrapper 不再 `exec`（旧写法会丢失退出码，launchd 永远看到 0），stdout/stderr 全部落到 `~/Library/Logs/EverythingSearch/index_*.log`，失败时弹桌面通知。
+- **索引根目录漂移守卫**：`TARGET_DIR` 里的目录改名或消失时立刻告警，而不是安静地只索引剩下的目录（2026-11-30 的"个人/行业/技术 → me"就是这个形态）。
+- **外部健康探针**：新增独立 launchd job（每 60 秒）请求 `/api/health`，健康状态翻转时桌面通知。它不依赖服务进程自身，进程根本没起来时也能发现。
+- **`/api/health` 语义收紧**：降级时返回 503（此前恒 200）；新增 `storage` 分项（`free_bytes` / `dataless_files` / `sparse_readable`）；Chroma 客户端改为进程级复用，探针每分钟调用不再反复建客户端。
+- **plist 加固**：`ThrottleInterval=30`（崩溃退避）、`ExitTimeOut=20`、日志集中到 `~/Library/Logs/EverythingSearch`；安装脚本自动清理入口已失效的僵尸实例与旧版固定 Label。
+- **重启改为 bootout + bootstrap**：`launchctl kickstart -k` 同样受 `ThrottleInterval` 节流（实测刚启动后重启会让服务停机 26 秒），改为显式卸载再装载，停机约 2-4 秒；卸载超时自动退回 kickstart，不会把服务留在停止态。
+- **重启检测区分故障类型**：服务已响应但自检不通过时报"服务已启动但健康检查未通过（storage=…）"，不再与"重启超时"混成一句。
+
+### 索引范围
+
+- **扫描器排除依赖/构建目录**：新增 `INDEX_EXCLUDE_DIRS`（默认 `node_modules`、`dist`、`build`、`target`、`vendor`、`__pycache__`、`.venv`、`venv`、`.next`、`.cache`），避免把机器生成内容整包向量化、既烧 token 又污染检索结果。
+
+### 安装
+
+- `install.sh` 的 launchd 安装改为转交 `scripts/install_launchd_wrappers.sh`（唯一事实来源），删除脚本内重复的 wrapper/plist 生成逻辑；新增 `--only app|index` 供交互式安装按需安装。
+
 ## [2.5.7] - 2026-08-17
 
 ### 模型与兼容

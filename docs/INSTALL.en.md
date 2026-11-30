@@ -123,6 +123,7 @@ The full configuration matrix lives in [PROJECT_MANUAL.en.md](PROJECT_MANUAL.en.
 | Key | Notes |
 | --- | --- |
 | `TARGET_DIR` | Root directory or list of roots to index |
+| `INDEX_EXCLUDE_DIRS` | Directory names skipped entirely while scanning (defaults: `node_modules`, `dist`, `build`, `target`, `vendor`, `__pycache__`, `.venv`, `venv`, `.next`, `.cache`) |
 | `MY_API_KEY` | Required for indexing embeddings; browser smart search also needs it |
 
 ### Common Optional Settings

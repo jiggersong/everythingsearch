@@ -2,6 +2,27 @@
 
 [English](CHANGELOG.en.md) | [中文](CHANGELOG.md)
 
+## [2.5.8] - 2026-11-30
+
+### Reliability (post-incident remediation for the 2026-11-20 outage)
+
+- **Startup preflight**: before launching gunicorn, the launchd entrypoint verifies the install location (never inside iCloud/TCC-protected folders), the interpreter, readability of critical sources, that `data/` has no dataless files, and that at least 2 GB is free. Failures emit one `FATAL[74/75/78]` line with a remediation hint instead of a traceback buried in a 10 MB log.
+- **Index evidence**: the incremental-index wrapper no longer `exec`s (the old form lost the exit code, so launchd always saw success). stdout/stderr go to `~/Library/Logs/EverythingSearch/index_*.log`, and failures raise a desktop notification.
+- **Index-root drift guard**: renaming or removing an entry in `TARGET_DIR` now raises an alert instead of silently indexing whatever remains — exactly the failure mode seen on 2026-11-30.
+- **External health probe**: a dedicated launchd job (every 60 s) calls `/api/health` and notifies on state changes. It is independent of the service process, so it can detect "the process never came up".
+- **Stricter `/api/health`**: returns 503 when degraded (previously always 200), adds a `storage` section (`free_bytes` / `dataless_files` / `sparse_readable`), and reuses a process-wide Chroma client instead of building one per request.
+- **Hardened plists**: `ThrottleInterval=30`, `ExitTimeOut=20`, logs centralized under `~/Library/Logs/EverythingSearch`; the installer also removes zombie instances and legacy fixed labels.
+- **Restart via bootout + bootstrap**: `launchctl kickstart -k` is subject to `ThrottleInterval` too (a restart right after start left the service down for 26 s in testing); an explicit unload/reload brings it back in ~2-4 s and falls back to kickstart if unloading stalls, so the service is never left stopped.
+- **Restart diagnostics**: when the service answers but self-checks fail, the error is "service started but health check failed (storage=…)" rather than a generic restart timeout.
+
+### Index scope
+
+- **Dependency/build directories excluded**: new `INDEX_EXCLUDE_DIRS` (`node_modules`, `dist`, `build`, `target`, `vendor`, `__pycache__`, `.venv`, `venv`, `.next`, `.cache`) keeps generated trees out of the index.
+
+### Installer
+
+- `install.sh` now delegates launchd setup to `scripts/install_launchd_wrappers.sh` (single source of truth); the duplicated wrapper/plist generation was removed and `--only app|index` was added.
+
 ## [2.5.7] - 2026-08-17
 
 ### Models & compatibility

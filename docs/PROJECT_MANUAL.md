@@ -219,6 +219,7 @@ python -m everythingsearch search "<查询词>" --json
 | ------------------------------ | --------------------------------------------- | ----------------------------------------- |
 | `MY_API_KEY`                   | 空字符串                                       | 阿里通义千问 DashScope API Key（仅保存在本机 config.py） |
 | `TARGET_DIR`                   | `/path/to/documents` 或 `["/path1", "/path2"]` | 要索引的根目录（支持单目录或列表）                         |
+| `INDEX_EXCLUDE_DIRS`           | `["node_modules","dist","build","target","vendor",...]` | 扫描时整目录跳过的名字（依赖与构建产物）                 |
 | `ENABLE_MWEB`                  | `False/True`                                  | 是否一键无缝开启内置 MWeb 笔记整合；开启后系统即接管内部自动导出       |
 | `MWEB_LIBRARY_PATH`            | 默认系统库路径                                       | 指定 MWeb 主数据库目录（备用选项）                      |
 | `MWEB_DIR`                     | `data/mweb_export`                            | 闭环自动管理的 MWeb 笔记存落地区                       |
@@ -435,7 +436,7 @@ Flask 应用路由（核心）：
 - `GET /api/search?q=xxx&source=all|file|mweb` — 直接搜索 API（可选 `date_field` / `date_from` / `date_to` / `limit=1..200`；**不经过**大模型意图识别）
 - `POST /api/search/nl` — 自然语言搜索：调用 DashScope 输出结构化意图（含 `slots.q`、可选 `match_mode`、时间来源等）→ 执行 `SearchService.search`（可带 `exact_focus`）；需 API Key 与网络可达模型服务
 - `POST /api/search/interpret`、`POST /api/search/interpret/stream` — 基于当前结果列表生成简短「智能解读」（流式与非流式）；需 API Key，带每 IP 限流
-- `GET /api/health` — 监控状态。其中当 `vectordb.status` 不等于 `"ok"` (如有损或降级)时，顶层 `ok` 标识会严格返回 `false`，保持内外状态的监控健康强一致性。
+- `GET /api/health` — 监控状态。`vectordb.status` 或 `storage.status` 任一不等于 `"ok"` 时顶层 `ok` 为 `false`，且 **HTTP 状态码返回 503**（健康时 200），外部探针与 launchd 据此判断真实可用性。`storage` 分项包含 `free_bytes`（磁盘余量）、`dataless_files`（iCloud 未落地文件数）、`sparse_readable`（稀疏索引可读性）。
 - `POST /api/cache/clear` — 清空搜索**内存缓存**
 - `GET /api/file/read?filepath=...` — 读取**已索引根目录内**文件的文本内容
 - `GET /api/file/download?filepath=...` — 下载**已索引根目录内**文件

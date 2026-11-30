@@ -1,6 +1,6 @@
 # 执行方案：`code` 目录整体搬迁 + 服务稳定性整改
 
-> 生成时间：2026-11-30 ｜ 状态：**待确认，尚未执行搬迁**
+> 生成时间：2026-11-30 ｜ 状态：**已全部执行完毕（搬迁 + S1–S11）**，落地记录见 §7
 > 关联：[事故整改报告](INCIDENT_2026-11-30_SERVICE_OUTAGE.md)
 
 ---
@@ -63,6 +63,17 @@ ERROR [__main__] 索引已完成，但重启搜索服务失败: 停止搜索服�
 - 在 11-20 那次真实故障里，把"启动失败"和"重启检测失败"混在同一句报错里，掩盖了真实原因。
 
 **修复方向**（并入本文档 §2 的 S11）：改为 `launchctl kickstart -k <label>` 触发重启，然后**轮询 `/api/health` 直到 200**（而不是等端口消失），超时才报错。
+
+---
+
+### 0.3 本方案已执行完毕（2026-11-30 18:30 核对）
+
+| 阶段 | 结果 |
+|---|---|
+| 批 1（7 个无服务项目） | ✅ 已搬到 `~/code` |
+| 批 2（bookie、deepseek-harness） | ✅ 已搬到 `~/code`，plist 路径已改，服务正常（bookie :8765 / dsh-web :3080） |
+| 批 3（EverythingSearch） | ✅ 已搬到 `~/code/EverythingSearch`，venv、launchd、`~/.bash_profile` 全部对齐；`~/Documents/code` 已删除（未建软链） |
+| S1–S11 | ✅ 全部落地，详见 §7 |
 
 ---
 
@@ -574,14 +585,14 @@ def restart_app_service(service: LaunchdAppService, port: int, timeout_sec: floa
 
 | 阶段 | 内容 | 停机 | 前置 | 状态 |
 |---|---|---|---|---|
-| **P0-1** | 清僵尸 plist + 给当前 app/index plist 临时加 `ThrottleInterval` | 无 | 无 | ⏳ 待做（可随批 3 一起） |
+| **P0-1** | 清僵尸 plist + `ThrottleInterval` | 无 | 无 | ✅ 已完成（随批 3 + 安装脚本自动清理） |
 | **P0-2** | 批 1（7 个无服务项目） | 无 | 无 | ✅ 已完成 |
-| **P0-3** | 批 2（bookie、deepseek-harness） | 各 ~10s | 无 | ⏸ 待你确认 |
-| **P1-1** | 批 3（EverythingSearch 搬家 + venv + 重装 launchd） | ~2min | 建议在你不使用搜索服务时 | ⏸ 待你确认 |
-| **P1-2** | S2/S3/S4 + **S11**（preflight、索引留证、探针、重启检测修复） | 无（改脚本后重启一次） | 批 3 完成 | ⏳ 待做 |
-| ~~P1-3~~ | ~~触发一次增量索引~~ | — | — | ✅ **你已手动完成**（+666 文件，0 失败） |
-| **P1-4** | S10（排除 `node_modules` 等目录）+ 按 §5.2-A 调整 `TARGET_DIR` | 重启 1 次 | 无 | ⏳ 待你确认范围 |
-| **P2** | S5（health 503）+ S6（日志保留）+ S8（计数告警） | 重启 1 次 | 无 | ⏳ 待做 |
+| **P0-3** | 批 2（bookie、deepseek-harness） | 各 ~10s | 无 | ✅ 已完成 |
+| **P1-1** | 批 3（EverythingSearch 搬家 + venv + 重装 launchd） | ~2min | 建议在你不使用搜索服务时 | ✅ 已完成 |
+| **P1-2** | S2/S3/S4 + **S11** | 无（重启一次） | 批 3 完成 | ✅ 已完成 |
+| ~~P1-3~~ | ~~触发一次增量索引~~ | — | — | ✅ 你已手动完成 + 搬迁后自动跑完一轮 |
+| **P1-4** | S10 + 按 §5.2-A 调整 `TARGET_DIR`（只索引 `heytea` + `me`） | 重启 1 次 | 无 | ✅ 已完成 |
+| **P2** | S5（health 503）+ S6（日志保留）+ S8（计数告警/退避） | 重启 1 次 | 无 | ✅ 已完成 |
 
 **建议时间窗**：批 3 放在你连续 40 分钟不使用搜索服务的时间段。其余步骤随时可做。
 > 注意：批 3 之后会再做一次增量索引（因为服务与路径变了），但**没有大块新增内容**，预计 1 分钟内完成。
@@ -591,30 +602,33 @@ def restart_app_service(service: LaunchdAppService, port: int, timeout_sec: floa
 ## 4. 验收清单（可逐条打勾）
 
 ```bash
-# A. 位置
-ls -lO ~/code/EverythingSearch/data | grep -c dataless        # 期望 0
-grep -rIl "/Users/jigger/Documents/code/" ~/Library/LaunchAgents/  # 期望无输出
-grep -n "Documents/code" ~/.bash_profile                        # 期望无输出（或只剩软链说明）
+SUF=$(awk -F= '/^INSTANCE_SUFFIX=/{print $2}' ~/code/EverythingSearch/scripts/.launchd_instance)
 
-# B. 服务
-launchctl print gui/$(id -u) | grep -c "com.jigger.everythingsearch"   # 期望 2
-curl -s 127.0.0.1:8000/api/health                                        # ok:true, count>0
-lsof -nP -iTCP:3080 -sTCP:LISTEN                                         # dsh web 正常
-launchctl print gui/$(id -u)/com.bookie.library | grep state
+# A. 位置与残留引用
+ls -lO ~/code/EverythingSearch/data | grep -c dataless                  # 期望 0
+grep -rIl "/Users/jigger/Documents/code/" ~/Library/LaunchAgents/*.plist  # 期望无输出（.bak 不算）
+grep -n "Documents/code" ~/.bash_profile                                 # 期望无输出
 
-# C. 冷启动（关键，模拟本次故障场景）
-launchctl kickstart -k gui/$(id -u)/com.jigger.everythingsearch.app.<新后缀>
-sleep 8 && curl -s -o /dev/null -w "%{http_code}\n" 127.0.0.1:8000/api/health   # 期望 200
+# B. 服务与实例（3 个 job：app / index / probe）
+ls ~/Library/LaunchAgents/com.jigger.everythingsearch.*.plist | grep -vc '\.bak'   # 期望 3
+launchctl print "gui/$(id -u)/com.jigger.everythingsearch.app.$SUF" | grep state    # 期望 running
+curl -s 127.0.0.1:8000/api/health                                       # ok:true + storage.status=ok
+lsof -nP -iTCP:3080 -sTCP:LISTEN                                        # dsh web 正常
 
-# D. 告警（关键，验证"能发现故障"）
-launchctl bootout gui/$(id -u)/com.jigger.everythingsearch.app.<新后缀>
-# 等 90 秒，期望收到桌面通知；然后
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.jigger.everythingsearch.app.<新后缀>.plist
+# C. 冷启动（模拟本次故障场景）
+launchctl kickstart -k "gui/$(id -u)/com.jigger.everythingsearch.app.$SUF"
+sleep 3 && curl -s -o /dev/null -w "%{http_code}\n" 127.0.0.1:8000/api/health   # 期望 200（实测 ~2s）
+
+# D. 告警（验证"能发现故障"）
+launchctl bootout "gui/$(id -u)/com.jigger.everythingsearch.app.$SUF"
+sleep 70 && tail -3 ~/Library/Logs/EverythingSearch/probe_$(date +%F).log   # 期望 ok -> fail
+launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.jigger.everythingsearch.app.$SUF.plist
+sleep 70 && tail -2 ~/Library/Logs/EverythingSearch/probe_$(date +%F).log   # 期望 fail -> ok
 
 # E. 索引（验证 TARGET_DIR 生效 + 目录漂移守卫）
-launchctl kickstart -k gui/$(id -u)/com.jigger.everythingsearch.index.<新后缀>
+launchctl kickstart -k "gui/$(id -u)/com.jigger.everythingsearch.index.$SUF"
 tail -20 ~/Library/Logs/EverythingSearch/index_$(date +%F).log
-# 期望：扫描文件数明显上升（约 +4,000），无 TARGET_DIR 缺失告警
+# 期望：正常结束 rc=0；把 TARGET_DIR 里某个目录临时改名后重跑，应出现 WARN + 桌面通知
 ```
 
 ---
@@ -631,12 +645,13 @@ tail -20 ~/Library/Logs/EverythingSearch/index_$(date +%F).log
 | 4 | `~/Documents/code` 收尾 | **不做软链，做干净**；老脚本引用的直接改脚本 | ⏳ 批 3 完成后删除目录 + 改 `~/.bash_profile` |
 | 5 | 索引策略 | 你已手动跑完增量索引 | ✅ 已核验：+666 文件 / 0 失败 / document_count 79,266 |
 
-### 5.2 仍待你确认（2 项，不影响当前执行）
+### 5.2 追加决策（2026-11-30 你已拍板）
 
-| # | 待确认 | 影响 | 我的默认动作 |
+| # | 决策点 | 你的决定 | 落地状态 |
 |---|---|---|---|
-| A | `work-all`（新增目录）与 `heytea-code`（代码目录）是否长期纳入索引？ | 不纳入 → 下轮增量会移除 139 条索引条目（可一条命令恢复） | **保持现状（继续索引）**，等你明确再改 |
-| B | S10（排除 `node_modules`）是否要顺手把 `dist/build/target/vendor` 一起排除？ | 影响以后索引范围的宽窄 | 建议一起排除 |
+| A | `work-all`、`heytea-code`、搬迁后的 `~/code` 是否纳入索引 | **都不索引** | ✅ `TARGET_DIR` 只保留 `~/Documents/heytea` + `~/Documents/me`；下轮增量已移除 139 条 |
+| B | S10 排除范围 | 按建议一起排除 `dist/build/target/vendor` | ✅ 新增 `INDEX_EXCLUDE_DIRS`（含 `node_modules`、`__pycache__`、`.venv` 等） |
+| C | 旧路径是否留软链 | **不留**，老脚本直接改 | ✅ `~/Documents/code` 已删除；`~/.bash_profile` 的 `tocode` 与登录 `cd` 已改到 `~/code` |
 
 > 关于"做干净"：批 3 完成后我会
 > ① 删除空的 `~/Documents/code`（不建软链）；
@@ -662,3 +677,50 @@ tail -20 ~/Library/Logs/EverythingSearch/index_$(date +%F).log
 | 索引后服务状态 | `document_count` 73,318 → **79,266**（+5,948 = 新增块数） | `/api/health` |
 | 扫描器排除规则 | **只跳过隐藏目录，不排除 `node_modules`**（全包 grep 零命中） | `document_scan.py:638` |
 | 重启检测实现 | `_wait_port_listeners_gone(port, 15s)` — KeepAlive 下必然超时误报 | `app_service_control.py:122-128` |
+
+
+---
+
+## 7. 落地记录与新发现（2026-11-30 18:30）
+
+### 7.1 S1–S11 实施对照
+
+| 项 | 实施位置 | 验收证据 |
+|---|---|---|
+| S1 plist 加固 | `scripts/install_launchd_wrappers.sh` 生成三个 plist；bookie / dsh-web 也补了 `ThrottleInterval=30`、`ExitTimeOut=20` | `plutil -p` 可见；`tests/test_launchd_wrappers.py` 断言 |
+| S2 启动自检 | `scripts/launchd/app_wrapper.sh`（位置/TCC 守卫、解释器、关键源码、`data/` dataless、磁盘余量） | `~/Library/Logs/EverythingSearch/app_launcher_*.log` 每次启动一行 `preflight OK`；冷启动实测 2 秒 200 |
+| S3 索引留证 | `scripts/launchd/index_wrapper.sh`（去 `exec`、全量落盘、失败通知） | `index_2026-11-30.log` 有 `开始 / 结束 rc=0` 分界 |
+| S4 外部探针 | `scripts/launchd/probe_wrapper.sh` + `com.jigger.everythingsearch.probe.<后缀>` | 主动 `bootout` 后 22 秒探针记录 `ok -> fail` 并弹通知；恢复后 `fail -> ok` |
+| S5 health 503 | `everythingsearch/app.py`、`services/health_service.py` | 新增 `storage` 分项；降级返回 503；`tests/test_health_service.py`、`tests/test_app.py` |
+| S6 日志保留 | 探针 wrapper 内 `find -mtime +14/+30 -delete` | 首次安装后日志目录已就绪 |
+| S7 僵尸实例 | 安装脚本 `cleanup_stale_instances()`（含旧版固定 Label） | 安装输出"清理旧实例"；当前 3 个实例、无僵尸 |
+| S8 失败计数/退避 | `app_wrapper.sh` 的 `record_failure()`（30 分钟窗口、5 次告警一次、之后退避 180s） | 逻辑随 wrapper 安装；单测覆盖启动路径不便，靠日志核对 |
+| S9 漂移守卫 | `index_wrapper.sh` 中 `config.get_target_dirs()` 存在性检查 | 目录缺失时 `WARN` + 桌面通知 |
+| S10 目录排除 | `config.INDEX_EXCLUDE_DIRS` → `infra/settings.py` → `indexing/scan_filters.py`，4 处 `os.walk` 全部接入 | `tests/test_indexing_file_scanner.py` 新增 2 例 |
+| S11 重启检测 | `infra/app_service_control.py`（`_fetch_health_snapshot` 兼容 503、`_wait_service_healthy` 区分故障类型） | 索引后重启实测：`正在重启搜索服务...` → 2.8 秒后 `搜索服务已就绪。`，`uptime` 归零 |
+
+### 7.2 新增发现（实施时才暴露出来的）
+
+1. **`launchctl kickstart -k` 也会被 `ThrottleInterval` 节流。**
+   给 plist 设了 `ThrottleInterval=30` 之后，索引结束触发的 `kickstart -k` 如果紧跟在上一次启动的 30 秒内，launchd 会等到节流窗口过去才重新拉起——实测服务停机 **26 秒**。
+   因此重启实现改为 **`bootout` + `bootstrap`**（显式卸载再装载，不受节流影响，停机 2-4 秒），并加上"等待 job 真正卸载"与"卸载超时退回 kickstart"两道保险，保证不会把服务留在停止态。
+
+2. **搬迁后第一轮增量索引会重建全部 MWeb 笔记（1142 条）。**
+   `data/mweb_export` 随仓库搬家，笔记的绝对路径变了，增量比对把它们判成"删除 + 新增"，于是 17:16 那轮跑了 9 分 38 秒。但 embedding 缓存全部命中（5660 块、0 次远端调用），**没有额外费用**，`document_count` 也从 77,359 收敛到 77,578 后稳定。以后再搬家会重复这一轮，属可接受的一次性成本。
+
+3. **`KeepAlive{SuccessfulExit:false}` 的风险大于收益。**
+   实测中一次正常退出（SIGTERM，exit 0）会让服务一直停着，直到人去处理——这正是本次事故最糟糕的形态（"停了没人知道"）。最终保留 `KeepAlive=true` + `ThrottleInterval=30` + wrapper 失败退避（连续 5 次失败后每次多睡 180 秒），既保留自愈能力，又不会重现"10 秒一轮重启 1467 次"的日志风暴。
+
+4. **旧实例在 launchd 的 `disabled services` 表里留有 `=> enabled` 记录。**
+   这是 override 数据库的残留（不是已加载的 job），`launchctl list` 里看不到、也不占资源；清它需要改系统受保护文件，收益为零，**保留不动**。验收以"plist 文件数 = 3 且 `launchctl print` 里 `state = running`"为准，不要再用 `grep -c com.jigger.everythingsearch`（会把残留记录算进去，得出 4 这种误导性数字）。
+
+### 7.3 当前运行态（2026-11-30 18:30）
+
+| 组件 | 状态 |
+|---|---|
+| 搜索服务 `:8000` | running，`/api/health` 200，`document_count` 77,578 |
+| 定时索引 | `StartInterval=1800`；18:09 那轮判定"索引已是最新"，未触发重启 |
+| 健康探针 | 每 60 秒；本轮已实测 `ok -> fail -> ok` 全链路告警 |
+| bookie `:8765` | running，200 |
+| dsh-web `:3080` | running，401（鉴权正常） |
+| 其它 | `~/Documents/code` 已删除；`~/.bash_profile` 指向 `~/code`；`data/` 0 dataless |
