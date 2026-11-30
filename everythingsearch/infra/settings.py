@@ -33,6 +33,7 @@ class Settings:
 
     dashscope_api_key: str | None
     target_dirs: tuple[str, ...]
+    exclude_dirs: tuple[str, ...]
     enable_mweb: bool
     mweb_library_path: str
     mweb_dir: str | None
@@ -174,6 +175,7 @@ def _load_settings() -> Settings:
     local_config = _load_local_config()
 
     target_dirs = _load_target_dirs(local_config)
+    exclude_dirs = _load_exclude_dirs(local_config)
     enable_mweb = _load_bool(local_config, "ENABLE_MWEB", default=False)
     
     mweb_library_path = _load_required_path(
@@ -193,6 +195,7 @@ def _load_settings() -> Settings:
     settings = Settings(
         dashscope_api_key=_load_dashscope_api_key(local_config),
         target_dirs=target_dirs,
+        exclude_dirs=exclude_dirs,
         enable_mweb=enable_mweb,
         mweb_library_path=mweb_library_path,
         mweb_dir=mweb_dir if enable_mweb else None,
@@ -372,6 +375,22 @@ def _load_target_dirs(local_config: ModuleType | None) -> tuple[str, ...]:
             normalized.append(resolved)
             seen.add(resolved)
     return tuple(normalized)
+
+
+def _load_exclude_dirs(local_config: ModuleType | None) -> tuple[str, ...]:
+    """读取扫描时要整目录跳过的名字；未配置时按 config 注释约定给出兜底。"""
+    from ..indexing.scan_filters import DEFAULT_EXCLUDE_DIRS
+
+    if local_config is None:
+        return DEFAULT_EXCLUDE_DIRS
+    raw_value = getattr(local_config, "INDEX_EXCLUDE_DIRS", DEFAULT_EXCLUDE_DIRS)
+    if isinstance(raw_value, str):
+        candidates = [raw_value]
+    elif isinstance(raw_value, (list, tuple, set, frozenset)):
+        candidates = list(raw_value)
+    else:
+        raise InvalidSettingError("INDEX_EXCLUDE_DIRS 必须是字符串或序列")
+    return tuple(str(item).strip() for item in candidates if str(item).strip())
 
 
 def _load_bool(local_config: ModuleType | None, name: str, *, default: bool) -> bool:

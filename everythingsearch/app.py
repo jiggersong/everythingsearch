@@ -78,9 +78,9 @@ def index():
 
 @app.route("/api/health")
 def api_health():
-    """健康检查接口，返回系统状态"""
+    """健康检查接口：正常 200，降级 503（供外部探针与 launchd 判断真实可用性）。"""
     snapshot = health_service.get_health_snapshot()
-    return jsonify(asdict(snapshot))
+    return jsonify(asdict(snapshot)), (200 if snapshot.ok else 503)
 
 
 @app.route("/api/search")

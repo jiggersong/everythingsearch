@@ -25,6 +25,22 @@ TARGET_DIR = "/path/to/your/documents"
 # 只索引路径中包含这些词的文件（空列表 [] 则索引全部）
 INDEX_ONLY_KEYWORDS = []
 
+# 扫描时整目录跳过的名字（依赖目录与构建产物）。
+# 为什么要排除：这些目录里全是机器生成的文件，索引它们既消耗 embedding token，
+# 又会把噪声写进检索结果。以 "." 开头的隐藏目录无论是否列出都会被跳过。
+INDEX_EXCLUDE_DIRS = [
+    "node_modules",
+    "dist",
+    "build",
+    "target",
+    "vendor",
+    "__pycache__",
+    ".venv",
+    "venv",
+    ".next",
+    ".cache",
+]
+
 # 3. [可选] 是否启用 MWeb 数据源
 # - 不安装 MWeb / 不需要检索 MWeb 内容：请保持 False（推荐）
 # - 需要检索 MWeb：设为 True，并配置 MWEB_DIR / MWEB_EXPORT_SCRIPT

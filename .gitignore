@@ -50,6 +50,7 @@ scripts/.launchd_instance
 scripts/.launchd_instance.mk
 scripts/launchd_app_wrapper.sh
 scripts/launchd_index_wrapper.sh
+scripts/launchd_probe_wrapper.sh
 
 # 远期演进规划与内部开发文档（避免杂音提交至开源仓库）
 dev_docs/

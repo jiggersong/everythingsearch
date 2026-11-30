@@ -280,40 +280,9 @@ configure_project() {
     log_ok "配置完成"
 }
 
-# 安装目录绝对路径的 SHA-256 前 12 位（launchd Label 后缀，多实例互不冲突）
-launchd_instance_suffix() {
-    local abs
-    abs="$(cd "$INSTALL_DIR" && pwd)"
-    printf '%s' "$abs" | shasum -a 256 | awk '{print substr($1,1,12)}'
-}
-
-write_launchd_instance_metadata() {
-    local label_app="$1"
-    local label_index="$2"
-    local instance_suffix="$3"
-    mkdir -p "${INSTALL_DIR}/scripts"
-    cat > "${INSTALL_DIR}/scripts/.launchd_instance" << META_EOF
-INSTANCE_SUFFIX=${instance_suffix}
-LABEL_APP=${label_app}
-LABEL_INDEX=${label_index}
-APP_PORT=${APP_PORT}
-META_EOF
-    cat > "${INSTALL_DIR}/scripts/.launchd_instance.mk" << MK_EOF
-LABEL_APP := ${label_app}
-LABEL_INDEX := ${label_index}
-APP_PLIST := ${HOME}/Library/LaunchAgents/${label_app}.plist
-INDEX_PLIST := ${HOME}/Library/LaunchAgents/${label_index}.plist
-MK_EOF
-}
-
 setup_launchd() {
     mkdir -p "${HOME}/Library/LaunchAgents"
     mkdir -p "${INSTALL_DIR}/scripts"
-
-    local instance_suffix label_app label_index
-    instance_suffix="$(launchd_instance_suffix)"
-    label_app="com.jigger.everythingsearch.app.${instance_suffix}"
-    label_index="com.jigger.everythingsearch.index.${instance_suffix}"
 
     # ⚠️ 提前告知 macOS TCC 隐私弹窗问题，避免用户被连续弹窗惊吓
     echo ""
@@ -335,113 +304,51 @@ setup_launchd() {
     echo ""
 
     echo ""
-    echo -e "${BLUE}[可选]${NC} 是否安装搜索服务开机自启? (登录后自动启动，崩溃自动重启)"
+    echo -e "${BLUE}[可选]${NC} 是否安装搜索服务常驻（开机自启，崩溃自动重启）?"
     echo -n "  安装搜索服务常驻? (y/N): "
     read -r install_app
-
-    if [[ "$install_app" =~ ^[Yy] ]]; then
-        APP_SERVICE_INSTALLED=true
-        local app_wrapper="${INSTALL_DIR}/scripts/launchd_app_wrapper.sh"
-        cat > "$app_wrapper" << WRAPPER_EOF
-#!/usr/bin/env bash
-set -euo pipefail
-APP_DIR="${INSTALL_DIR}"
-cd "\$APP_DIR" || exit 1
-LOG_DIR="\$APP_DIR/logs"
-PORT="\${PORT:-${APP_PORT}}"
-LOG_DATE=\$(date +%Y-%m-%d)
-mkdir -p "\$LOG_DIR"
-exec >>"\$LOG_DIR/launchd_app_\${LOG_DATE}.log" 2>&1
-exec "\$APP_DIR/venv/bin/python" -m gunicorn \\
-  -c "\$APP_DIR/gunicorn.conf.py" \\
-  -w 1 -b "127.0.0.1:\$PORT" --timeout 120 \\
-  everythingsearch.app:app
-WRAPPER_EOF
-        chmod +x "$app_wrapper"
-
-        local plist_target="${HOME}/Library/LaunchAgents/${label_app}.plist"
-        cat > "$plist_target" << PLIST_EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>${label_app}</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>/bin/bash</string>
-        <string>${app_wrapper}</string>
-    </array>
-    <key>RunAtLoad</key>
-    <true/>
-    <key>KeepAlive</key>
-    <true/>
-</dict>
-</plist>
-PLIST_EOF
-        launchctl bootout gui/$(id -u)/"${label_app}" 2>/dev/null || true
-        sleep 1
-        launchctl bootstrap gui/$(id -u) "$plist_target"
-        log_ok "搜索服务已安装为开机自启（实例 ${instance_suffix}，Label ${label_app}）"
-        echo "  Wrapper: ${app_wrapper}"
-        echo "  Plist:   $plist_target"
-    else
-        log_info "跳过搜索服务常驻安装"
-    fi
-
     echo ""
     echo -e "${BLUE}[可选]${NC} 是否安装定时自动增量索引? (约每 30 分钟一次；登录后也会尽快跑一轮)"
     echo -n "  安装定时索引任务? (y/N): "
     read -r install_cron
 
+    local only_csv=""
+    if [[ "$install_app" =~ ^[Yy] ]]; then
+        APP_SERVICE_INSTALLED=true
+        only_csv="app"
+    fi
     if [[ "$install_cron" =~ ^[Yy] ]]; then
         INDEX_SERVICE_INSTALLED=true
-        local index_wrapper="${INSTALL_DIR}/scripts/launchd_index_wrapper.sh"
-        cat > "$index_wrapper" << WRAPPER_EOF
-#!/usr/bin/env bash
-set -euo pipefail
-APP_DIR="${INSTALL_DIR}"
-cd "\$APP_DIR" || exit 1
-LOG_DIR="\$APP_DIR/logs"
-mkdir -p "\$LOG_DIR"
-exec "\$APP_DIR/venv/bin/python" -m everythingsearch.incremental
-WRAPPER_EOF
-        chmod +x "$index_wrapper"
-
-        local plist_target="${HOME}/Library/LaunchAgents/${label_index}.plist"
-        cat > "$plist_target" << PLIST_EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>${label_index}</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>/bin/bash</string>
-        <string>${index_wrapper}</string>
-    </array>
-    <key>RunAtLoad</key>
-    <true/>
-    <key>StartInterval</key>
-    <integer>1800</integer>
-</dict>
-</plist>
-PLIST_EOF
-        launchctl bootout gui/$(id -u)/"${label_index}" 2>/dev/null || true
-        sleep 1
-        launchctl bootstrap gui/$(id -u) "$plist_target"
-        log_ok "定时任务已安装（实例 ${instance_suffix}，Label ${label_index}；约每 30 分钟增量索引；修改 plist 后需 bootout + bootstrap 才生效）"
-        echo "  Wrapper: ${index_wrapper}"
-        echo "  Plist:   $plist_target"
-    else
-        log_info "跳过定时任务安装"
+        if [[ -n "$only_csv" ]]; then
+            only_csv="${only_csv},index"
+        else
+            only_csv="index"
+        fi
     fi
 
-    if [[ "${APP_SERVICE_INSTALLED:-false}" == "true" ]] || [[ "${INDEX_SERVICE_INSTALLED:-false}" == "true" ]]; then
-        write_launchd_instance_metadata "$label_app" "$label_index" "$instance_suffix"
-        log_ok "launchd 实例元数据: ${INSTALL_DIR}/scripts/.launchd_instance（供 run_app.sh / Makefile 使用）"
+    if [[ -z "$only_csv" ]]; then
+        log_info "跳过 launchd 常驻服务与定时索引安装"
+        return 0
     fi
+
+    # wrapper / plist 的唯一事实来源是 scripts/install_launchd_wrappers.sh
+    # （含 S1 plist 加固、S2 启动自检、S4 健康探针、S7 僵尸实例清理），这里只负责询问与转交。
+    if ! "${INSTALL_DIR}/scripts/install_launchd_wrappers.sh" --only "$only_csv" "$INSTALL_DIR"; then
+        log_warn "launchd 安装失败，请稍后手动执行: ./scripts/install_launchd_wrappers.sh"
+        return 1
+    fi
+
+    local label_app label_index
+    label_app="$(awk -F= '/^LABEL_APP=/{print $2}' "${INSTALL_DIR}/scripts/.launchd_instance" 2>/dev/null || true)"
+    label_index="$(awk -F= '/^LABEL_INDEX=/{print $2}' "${INSTALL_DIR}/scripts/.launchd_instance" 2>/dev/null || true)"
+
+    if [[ "${APP_SERVICE_INSTALLED:-false}" == "true" ]]; then
+        log_ok "搜索服务已安装为开机自启（Label ${label_app}）"
+    fi
+    if [[ "${INDEX_SERVICE_INSTALLED:-false}" == "true" ]]; then
+        log_ok "定时索引已安装（Label ${label_index}；约每 30 分钟）"
+    fi
+    log_ok "launchd 实例元数据: ${INSTALL_DIR}/scripts/.launchd_instance（供 run_app.sh / Makefile 使用）"
 }
 
 show_full_disk_access_guide() {

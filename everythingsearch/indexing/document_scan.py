@@ -21,6 +21,7 @@ from langchain_core.documents import Document
 from everythingsearch.embedding_cache import CachedEmbeddings
 from everythingsearch.indexing.path_utils import normalize_path, strip_lone_surrogates
 from everythingsearch.indexing.progress_estimator import estimate_tokens_from_texts
+from everythingsearch.indexing.scan_filters import excluded_dir_names, filter_walk_dirs
 from everythingsearch.indexing.progress_reporter import IndexProgressReporter
 from everythingsearch.infra.settings import get_settings
 
@@ -630,12 +631,13 @@ def scan_files(progress_reporter: IndexProgressReporter | None = None):
     # Phase 1: 遍历目录，收集有效文件，命中缓存则直接追加
     candidates = []  # (filepath, filename, ext, mtime)
 
+    blocked_dirs = excluded_dir_names(settings)
     for target_dir in target_dirs:
         if not os.path.isdir(target_dir):
             logger.warning("跳过不存在的目录: %s", target_dir)
             continue
         for root, dirs, files in os.walk(target_dir):
-            dirs[:] = [d for d in dirs if not d.startswith('.')]
+            dirs[:] = filter_walk_dirs(dirs, excluded=blocked_dirs)
 
             for file in files:
                 if file.startswith('.'):
@@ -891,8 +893,9 @@ def scan_mweb_notes(progress_reporter: IndexProgressReporter | None = None):
     # Phase 1: 遍历目录，命中缓存则直接追加
     candidates = []  # (filepath, mtime)
 
+    blocked_dirs = excluded_dir_names(settings)
     for root, dirs, files in os.walk(mweb_dir):
-        dirs[:] = [d for d in dirs if not d.startswith('.')]
+        dirs[:] = filter_walk_dirs(dirs, excluded=blocked_dirs)
         for file in files:
             if not file.endswith('.md') or file.startswith('.'):
                 continue

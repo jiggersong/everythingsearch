@@ -10,7 +10,11 @@ import pytest
 from everythingsearch.file_access import InvalidPathError
 from everythingsearch.infra.settings import reset_settings_cache
 from everythingsearch.services.file_service import BinaryPreviewNotAllowedError
-from everythingsearch.services.health_service import HealthSnapshot, VectorDbHealth
+from everythingsearch.services.health_service import (
+    HealthSnapshot,
+    StorageHealth,
+    VectorDbHealth,
+)
 from everythingsearch.services.search_service import (
     SearchExecutionBusyServiceError,
     SearchExecutionResult,
@@ -89,6 +93,12 @@ class TestHealthAPI:
                 uptime="0h 0m 1s",
                 uptime_seconds=1,
                 vectordb=VectorDbHealth(status="ok", document_count=2),
+                storage=StorageHealth(
+                    status="ok",
+                    free_bytes=10 * 1024 ** 3,
+                    dataless_files=0,
+                    sparse_readable=True,
+                ),
                 timestamp="2026-04-01T00:00:00",
             )
 
@@ -111,6 +121,12 @@ class TestHealthAPI:
             uptime="0h 1m 2s",
             uptime_seconds=62,
             vectordb=VectorDbHealth(status="not_initialized", document_count=0),
+            storage=StorageHealth(
+                status="ok",
+                free_bytes=10 * 1024 ** 3,
+                dataless_files=0,
+                sparse_readable=True,
+            ),
             timestamp="2026-04-01T00:00:00",
         )
 
@@ -121,7 +137,8 @@ class TestHealthAPI:
 
         rv = client.get('/api/health')
 
-        assert rv.status_code == 200
+        # 降级时必须返回 503，否则外部探针/launchd 无法区分"活着"与"可用"
+        assert rv.status_code == 503
         assert rv.get_json() == {
             "ok": False,
             "status": "degraded",
@@ -131,6 +148,12 @@ class TestHealthAPI:
             "vectordb": {
                 "status": "not_initialized",
                 "document_count": 0,
+            },
+            "storage": {
+                "status": "ok",
+                "free_bytes": 10 * 1024 ** 3,
+                "dataless_files": 0,
+                "sparse_readable": True,
             },
             "timestamp": "2026-04-01T00:00:00",
         }

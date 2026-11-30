@@ -133,13 +133,23 @@ def _wait_port_listeners_gone(port: int, timeout_sec: float = 15.0) -> None:
 
 
 def _fetch_health_snapshot(port: int, timeout_sec: float = 2.0) -> dict | None:
-    """读取 ``/api/health`` 快照；不可达或非 200 时返回 ``None``。"""
+    """读取 ``/api/health`` 快照。
+
+    200 与 503（降级）都算"服务已响应"：503 时返回快照，让调用方能区分
+    "进程没起来"与"起来了但数据不可用"，而不是把两者混成一句"重启超时"。
+    其它状态码或不可达返回 ``None``。
+    """
     url = f"http://127.0.0.1:{port}{_HEALTH_PATH}"
     try:
         with urllib.request.urlopen(url, timeout=timeout_sec) as response:  # noqa: S310 - 固定本机回环地址
-            if response.status != 200:
-                return None
             payload = response.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        if exc.code != 503:
+            return None
+        try:
+            payload = exc.read().decode("utf-8", "replace")
+        except OSError:
+            return None
     except (urllib.error.URLError, OSError, ValueError):
         return None
     try:
@@ -147,6 +157,18 @@ def _fetch_health_snapshot(port: int, timeout_sec: float = 2.0) -> dict | None:
     except json.JSONDecodeError:
         return None
     return snapshot if isinstance(snapshot, dict) else None
+
+
+def _describe_degraded(snapshot: dict) -> str:
+    """把降级快照压缩成一句可读原因，便于日志定位。"""
+    parts = []
+    vectordb = snapshot.get("vectordb")
+    if isinstance(vectordb, dict) and vectordb.get("status") != "ok":
+        parts.append(f"vectordb={vectordb.get('status')}")
+    storage = snapshot.get("storage")
+    if isinstance(storage, dict) and storage.get("status") != "ok":
+        parts.append(f"storage={storage.get('status')}")
+    return "，".join(parts) or f"status={snapshot.get('status')}"
 
 
 def _wait_service_healthy(
@@ -169,9 +191,11 @@ def _wait_service_healthy(
     """
     deadline = time.time() + timeout_sec
     last_reason = "未收到健康响应"
+    last_snapshot: dict | None = None
     while time.time() < deadline:
         snapshot = _fetch_health_snapshot(port)
         if snapshot is not None:
+            last_snapshot = snapshot
             ok = snapshot.get("ok") is True
             uptime = snapshot.get("uptime_seconds")
             uptime_int = uptime if isinstance(uptime, int) else None
@@ -184,9 +208,16 @@ def _wait_service_healthy(
                 return
             last_reason = f"ok={ok} uptime_seconds={uptime}"
         time.sleep(0.5)
+
+    if last_snapshot is not None:
+        # 服务进程在、接口有响应，但自检不通过：这是"启动成功但数据不可用"，不是重启检测失败。
+        raise RuntimeError(
+            f"服务已启动但健康检查未通过（{_describe_degraded(last_snapshot)}）；"
+            "请按提示处理（如 dataless 文件用 brctl download、磁盘不足先清理）。"
+        )
     raise RuntimeError(
         f"重启搜索服务超时（{timeout_sec:.0f}s 内健康检查未通过，最后状态: {last_reason}）；"
-        "请查看 logs/app_err.log 与 launchd 日志，确认是否 worker 启动失败。"
+        "请查看 ~/Library/Logs/EverythingSearch/app_launcher_*.log 与 logs/app_err.log，确认是否 worker 启动失败。"
     )
 
 
@@ -223,6 +254,21 @@ def _pid_exists(pid: int) -> bool:
         return True
 
 
+def _wait_launchd_unloaded(service: LaunchdAppService, timeout_sec: float = 10.0) -> bool:
+    """等待 launchd job 真正卸载。
+
+    为什么不能只判断一次：``launchctl bootout`` 返回时进程可能仍在优雅退出
+    （gunicorn 收尾通常 1-2 秒），此时 job 仍处于 loaded 状态；若紧接着 bootstrap
+    会报 "already loaded" 失败。
+    """
+    deadline = time.time() + timeout_sec
+    while time.time() < deadline:
+        if not is_launchd_job_loaded(service):
+            return True
+        time.sleep(0.2)
+    return not is_launchd_job_loaded(service)
+
+
 def _bootout_launchd_if_loaded(service: LaunchdAppService) -> bool:
     if not is_launchd_job_loaded(service):
         return False
@@ -235,7 +281,7 @@ def _bootout_launchd_if_loaded(service: LaunchdAppService) -> bool:
     if result.returncode != 0:
         stderr = (result.stderr or "").strip()
         raise RuntimeError(f"停止搜索服务失败: {stderr or result.returncode}")
-    if is_launchd_job_loaded(service):
+    if not _wait_launchd_unloaded(service):
         raise RuntimeError("停止搜索服务失败，请稍后重试。")
     return True
 
@@ -294,25 +340,28 @@ def restart_search_service(port: int, snapshot: SearchServiceSnapshot | None = N
     service = resolve_launchd_app_service()
 
     if service.plist_path.is_file():
-        # launchd 自己接管进程生命周期：kickstart -k 会先停旧实例再拉新实例。
-        # 这里不能再手工 kill + 等端口消失（KeepAlive 会立刻重新绑定端口，等待必然超时）。
+        # 为什么用 bootout + bootstrap 而不是 kickstart -k：
+        # plist 里为了压住崩溃重启风暴设了 ThrottleInterval=30，而 kickstart -k 同样受
+        # 该节流约束——实测在刚启动后触发重启会让服务停机 26 秒（等节流窗口过去）。
+        # bootout + bootstrap 是显式的"卸载再装载"，不受节流影响，停机约 2-4 秒。
         before = _fetch_health_snapshot(port)
         max_uptime_seconds: int | None = None
         if before is not None and isinstance(before.get("uptime_seconds"), int):
             # 预留 5 秒误差，用于确认重启后 uptime 确实回退
             max_uptime_seconds = int(before["uptime_seconds"]) + 5
 
+        try:
+            _bootout_launchd_if_loaded(service)
+        except RuntimeError as exc:
+            # 卸载超时（老进程收尾慢）：退回 kickstart -k，优先保证服务能起来
+            logger.warning("%s；改用 kickstart 重启", exc)
+            subprocess.run(
+                ["launchctl", "kickstart", "-k", service.job_target],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
         _bootstrap_launchd_if_needed(service)
-
-        result = subprocess.run(
-            ["launchctl", "kickstart", "-k", service.job_target],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if result.returncode != 0:
-            stderr = (result.stderr or "").strip()
-            raise RuntimeError(f"重启搜索服务失败: {stderr or result.returncode}")
 
         _wait_service_healthy(port, timeout_sec=30.0, max_uptime_seconds=max_uptime_seconds)
         logger.info("搜索服务已就绪。")

@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 
 from everythingsearch.indexing.path_utils import normalize_path
+from everythingsearch.indexing.scan_filters import excluded_dir_names, filter_walk_dirs
 from everythingsearch.infra.settings import get_settings, require_target_dirs
 
 
@@ -22,12 +23,13 @@ def scan_disk_files_for_index() -> dict[str, tuple[float, str]]:
         用于索引任务开始前的规模判断。
     """
     settings = get_settings()
+    blocked_dirs = excluded_dir_names(settings)
     result: dict[str, tuple[float, str]] = {}
     for target_dir in require_target_dirs(settings):
         if not os.path.isdir(target_dir):
             continue
         for root, dirs, files in os.walk(target_dir):
-            dirs[:] = [dirname for dirname in dirs if not dirname.startswith(".")]
+            dirs[:] = filter_walk_dirs(dirs, excluded=blocked_dirs)
             for filename in files:
                 if filename.startswith("."):
                     continue
@@ -63,8 +65,9 @@ def scan_mweb_notes_for_index() -> dict[str, tuple[float, str]]:
     mweb_dir = settings.mweb_dir
     if not mweb_dir or not os.path.isdir(mweb_dir):
         return result
+    blocked_dirs = excluded_dir_names(settings)
     for root, dirs, files in os.walk(mweb_dir):
-        dirs[:] = [dirname for dirname in dirs if not dirname.startswith(".")]
+        dirs[:] = filter_walk_dirs(dirs, excluded=blocked_dirs)
         for filename in files:
             if filename.startswith(".") or not filename.endswith(".md"):
                 continue
