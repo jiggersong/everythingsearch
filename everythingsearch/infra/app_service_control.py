@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import signal
 import subprocess
 import time
+import urllib.error
+import urllib.request
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,6 +21,7 @@ logger = logging.getLogger(__name__)
 
 _DEFAULT_APP_LABEL = "com.jigger.everythingsearch.app"
 _PROCESS_MARKERS = ("everythingsearch",)
+_HEALTH_PATH = "/api/health"
 
 
 @dataclass(frozen=True)
@@ -128,6 +132,64 @@ def _wait_port_listeners_gone(port: int, timeout_sec: float = 15.0) -> None:
     raise RuntimeError("停止搜索服务超时，请稍后手动重启搜索服务。")
 
 
+def _fetch_health_snapshot(port: int, timeout_sec: float = 2.0) -> dict | None:
+    """读取 ``/api/health`` 快照；不可达或非 200 时返回 ``None``。"""
+    url = f"http://127.0.0.1:{port}{_HEALTH_PATH}"
+    try:
+        with urllib.request.urlopen(url, timeout=timeout_sec) as response:  # noqa: S310 - 固定本机回环地址
+            if response.status != 200:
+                return None
+            payload = response.read().decode("utf-8", "replace")
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
+    try:
+        snapshot = json.loads(payload)
+    except json.JSONDecodeError:
+        return None
+    return snapshot if isinstance(snapshot, dict) else None
+
+
+def _wait_service_healthy(
+    port: int,
+    timeout_sec: float = 30.0,
+    *,
+    max_uptime_seconds: int | None = None,
+) -> None:
+    """轮询健康检查，直到服务真正可用。
+
+    为什么不用"等端口消失"：服务由 launchd ``KeepAlive`` 托管，进程一停就被重新拉起并
+    立刻重新绑定端口，端口不存在"消失"的窗口，等待必然超时——这正是历史上反复出现
+    "停止搜索服务超时/重启搜索服务超时"误报的根因。
+
+    为什么用 ``/api/health`` 而不是端口或 PID：master 存活但 worker 启动失败时 PID 依然
+    在，只有健康检查能识别"进程在、服务不可用"（2026-11-20 事故即为此形态）。
+
+    ``max_uptime_seconds`` 用于确认"确实重启过"：若服务未真正重启，uptime 会持续增长并
+    超过该阈值，从而不会把旧实例误判为新实例。
+    """
+    deadline = time.time() + timeout_sec
+    last_reason = "未收到健康响应"
+    while time.time() < deadline:
+        snapshot = _fetch_health_snapshot(port)
+        if snapshot is not None:
+            ok = snapshot.get("ok") is True
+            uptime = snapshot.get("uptime_seconds")
+            uptime_int = uptime if isinstance(uptime, int) else None
+            restart_confirmed = (
+                max_uptime_seconds is None
+                or uptime_int is None
+                or uptime_int <= max_uptime_seconds
+            )
+            if ok and restart_confirmed:
+                return
+            last_reason = f"ok={ok} uptime_seconds={uptime}"
+        time.sleep(0.5)
+    raise RuntimeError(
+        f"重启搜索服务超时（{timeout_sec:.0f}s 内健康检查未通过，最后状态: {last_reason}）；"
+        "请查看 logs/app_err.log 与 launchd 日志，确认是否 worker 启动失败。"
+    )
+
+
 def _terminate_pids(pids: list[int]) -> None:
     for pid in pids:
         try:
@@ -232,11 +294,15 @@ def restart_search_service(port: int, snapshot: SearchServiceSnapshot | None = N
     service = resolve_launchd_app_service()
 
     if service.plist_path.is_file():
+        # launchd 自己接管进程生命周期：kickstart -k 会先停旧实例再拉新实例。
+        # 这里不能再手工 kill + 等端口消失（KeepAlive 会立刻重新绑定端口，等待必然超时）。
+        before = _fetch_health_snapshot(port)
+        max_uptime_seconds: int | None = None
+        if before is not None and isinstance(before.get("uptime_seconds"), int):
+            # 预留 5 秒误差，用于确认重启后 uptime 确实回退
+            max_uptime_seconds = int(before["uptime_seconds"]) + 5
+
         _bootstrap_launchd_if_needed(service)
-        pids = list_search_service_pids(port)
-        if pids:
-            _terminate_pids(pids)
-            _wait_port_listeners_gone(port, timeout_sec=10.0)
 
         result = subprocess.run(
             ["launchctl", "kickstart", "-k", service.job_target],
@@ -248,13 +314,9 @@ def restart_search_service(port: int, snapshot: SearchServiceSnapshot | None = N
             stderr = (result.stderr or "").strip()
             raise RuntimeError(f"重启搜索服务失败: {stderr or result.returncode}")
 
-        deadline = time.time() + 20.0
-        while time.time() < deadline:
-            if list_search_service_pids(port):
-                logger.info("搜索服务已就绪。")
-                return True
-            time.sleep(0.5)
-        raise RuntimeError("重启搜索服务超时，请手动重新启动搜索服务。")
+        _wait_service_healthy(port, timeout_sec=30.0, max_uptime_seconds=max_uptime_seconds)
+        logger.info("搜索服务已就绪。")
+        return True
 
     pids = list_search_service_pids(port)
     if pids:

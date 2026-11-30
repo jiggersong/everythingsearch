@@ -84,8 +84,13 @@ def test_restart_search_service_uses_launchd_when_plist_exists(monkeypatch, tmp_
     monkeypatch.setattr(asc, "resolve_launchd_app_service", lambda: service)
     monkeypatch.setattr(asc, "is_launchd_job_loaded", lambda _service: True)
     monkeypatch.setattr(asc, "list_search_service_pids", lambda port: [321] if port == 8000 else [])
-    monkeypatch.setattr(asc, "_terminate_pids", lambda pids: None)
-    monkeypatch.setattr(asc, "_wait_port_listeners_gone", lambda *args, **kwargs: None)
+
+    terminated: list[int] = []
+    monkeypatch.setattr(asc, "_terminate_pids", lambda pids: terminated.extend(pids))
+    port_wait_calls: list[int] = []
+    monkeypatch.setattr(asc, "_wait_port_listeners_gone", lambda *a, **k: port_wait_calls.append(1))
+    monkeypatch.setattr(asc, "_fetch_health_snapshot", lambda port, timeout_sec=2.0: None)
+    monkeypatch.setattr(asc, "_wait_service_healthy", lambda *a, **k: None)
 
     def fake_run(cmd, **kwargs):
         calls.append(cmd)
@@ -96,6 +101,43 @@ def test_restart_search_service_uses_launchd_when_plist_exists(monkeypatch, tmp_
     snapshot = asc.SearchServiceSnapshot(launchd_was_loaded=True, service_was_running=True)
     assert asc.restart_search_service(8000, snapshot) is True
     assert ["launchctl", "kickstart", "-k", service.job_target] in calls
+
+
+def test_restart_search_service_does_not_kill_or_wait_for_port_under_launchd(monkeypatch, tmp_path):
+    """回归用例：launchd 托管时不得手工 kill 进程、不得等待端口消失。
+
+    历史 bug：重启流程 kill 掉进程后等端口 8000 消失，但 KeepAlive 会立刻重新拉起并
+    重新绑定端口，端口永远不"消失"，于是每次重启都等满超时并误报
+    "停止搜索服务超时"（2026-11-20 与 2026-11-30 均出现）。
+    """
+    service = asc.LaunchdAppService(
+        label="com.test.app",
+        plist_path=tmp_path / "com.test.app.plist",
+        bootstrap_domain="gui/501",
+    )
+    service.plist_path.write_text("plist", encoding="utf-8")
+
+    monkeypatch.setattr(asc, "resolve_launchd_app_service", lambda: service)
+    monkeypatch.setattr(asc, "is_launchd_job_loaded", lambda _service: True)
+    # 进程一直在：模拟 KeepAlive 立刻拉起
+    monkeypatch.setattr(asc, "list_search_service_pids", lambda port: [321])
+
+    terminated: list[int] = []
+    monkeypatch.setattr(asc, "_terminate_pids", lambda pids: terminated.extend(pids))
+    port_wait_calls: list[int] = []
+    monkeypatch.setattr(asc, "_wait_port_listeners_gone", lambda *a, **k: port_wait_calls.append(1))
+    monkeypatch.setattr(asc, "_fetch_health_snapshot", lambda port, timeout_sec=2.0: None)
+    monkeypatch.setattr(asc, "_wait_service_healthy", lambda *a, **k: None)
+    monkeypatch.setattr(
+        asc.subprocess,
+        "run",
+        lambda cmd, **kwargs: asc.subprocess.CompletedProcess(cmd, 0, "", ""),
+    )
+
+    snapshot = asc.SearchServiceSnapshot(launchd_was_loaded=True, service_was_running=True)
+    assert asc.restart_search_service(8000, snapshot) is True
+    assert terminated == [], "launchd 托管时不应手工 kill 进程"
+    assert port_wait_calls == [], "launchd 托管时不应等待端口消失"
 
 
 def test_restart_search_service_starts_when_plist_exists_even_if_stopped(monkeypatch, tmp_path):
@@ -120,6 +162,8 @@ def test_restart_search_service_starts_when_plist_exists_even_if_stopped(monkeyp
     monkeypatch.setattr(asc, "list_search_service_pids", fake_list)
     monkeypatch.setattr(asc, "_terminate_pids", lambda pids: None)
     monkeypatch.setattr(asc, "_wait_port_listeners_gone", lambda *args, **kwargs: None)
+    monkeypatch.setattr(asc, "_fetch_health_snapshot", lambda port, timeout_sec=2.0: None)
+    monkeypatch.setattr(asc, "_wait_service_healthy", lambda *a, **k: None)
 
     def fake_run(cmd, **kwargs):
         calls.append(cmd)
@@ -173,3 +217,40 @@ def test_suspend_search_service_for_rebuild_restarts_on_exit(monkeypatch):
         events.append("work")
 
     assert events == ["stop", "work", "restart"]
+
+
+def test_wait_service_healthy_accepts_restarted_instance(monkeypatch):
+    monkeypatch.setattr(
+        asc,
+        "_fetch_health_snapshot",
+        lambda port, timeout_sec=2.0: {"ok": True, "uptime_seconds": 3},
+    )
+
+    # 不抛异常即通过：uptime 已回退到阈值内
+    asc._wait_service_healthy(8000, timeout_sec=1.0, max_uptime_seconds=10)
+
+
+def test_wait_service_healthy_rejects_stale_instance(monkeypatch):
+    """旧实例仍在服务（uptime 未回退）时不应误判为重启成功。"""
+    monkeypatch.setattr(
+        asc,
+        "_fetch_health_snapshot",
+        lambda port, timeout_sec=2.0: {"ok": True, "uptime_seconds": 9999},
+    )
+    monkeypatch.setattr(asc.time, "sleep", lambda _seconds: None)
+
+    with pytest.raises(RuntimeError, match="健康检查未通过"):
+        asc._wait_service_healthy(8000, timeout_sec=0.05, max_uptime_seconds=10)
+
+
+def test_wait_service_healthy_rejects_degraded_service(monkeypatch):
+    """ok=false（如向量库读不到）时必须报错，不能当成可用。"""
+    monkeypatch.setattr(
+        asc,
+        "_fetch_health_snapshot",
+        lambda port, timeout_sec=2.0: {"ok": False, "uptime_seconds": 1},
+    )
+    monkeypatch.setattr(asc.time, "sleep", lambda _seconds: None)
+
+    with pytest.raises(RuntimeError, match="健康检查未通过"):
+        asc._wait_service_healthy(8000, timeout_sec=0.05)
