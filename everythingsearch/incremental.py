@@ -139,6 +139,25 @@ def run_incremental():
     finally:
         lock.release()
 
+    # macdocs 上传（索引锁之外；内部自带互斥与 try/except，失败不影响索引）
+    _run_macdocs_hook()
+
+
+def _run_macdocs_hook() -> None:
+    """索引构建的尾巴：导出并上传 macdocs 包。
+
+    整体包在 try/except 里——任何情况下都不能让索引任务以非零码退出。
+    """
+    try:
+        from scripts.upload_macdocs import after_index_build
+    except Exception as exc:  # noqa: BLE001 - 模块缺失/依赖缺失都只记日志
+        logger.warning("macdocs: 模块不可用，跳过（%r）", exc)
+        return
+    try:
+        after_index_build()
+    except Exception as exc:  # noqa: BLE001 - 兜底，绝不上抛
+        logger.warning("macdocs: 上传异常（已忽略）: %r", exc)
+
 
 def _run_incremental_impl():
     settings = get_settings()
@@ -484,6 +503,8 @@ def run_full(plan: FullRebuildPlan):
         sys.exit(1)
     finally:
         lock.release()
+
+    _run_macdocs_hook()
 
 
 def _run_full_rebuild_body(settings, plan: FullRebuildPlan) -> None:
