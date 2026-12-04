@@ -55,7 +55,7 @@ welcome() {
     echo -e "${CYAN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
     echo -e "  ${YELLOW}安装流程概览${NC}"
     echo -e "${CYAN}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
-    echo "  1. 环境检查 (macOS / Homebrew / Python 3.10-3.11)"
+    echo "  1. 环境检查 (macOS / Homebrew / Python 3.10-3.11 / SQLite >= 3.43)"
     echo "  2. 安装 Python 依赖 (${pkg_count} 个包，约 ${est_low}-${est_high} 分钟)"
     echo "  3. 配置向导 (API Key + 索引目标目录)"
     echo "  4. 可选：开机自启 + 定时增量索引"
@@ -139,6 +139,28 @@ check_python() {
     fi
 
     PYTHON_CMD="$py_cmd"
+    check_sqlite "$PYTHON_CMD"
+}
+
+check_sqlite() {
+    local py="$1"
+    local ver
+    ver=$("$py" -c 'import sqlite3; print(sqlite3.sqlite_version)' 2>/dev/null || true)
+    if [[ -z "$ver" ]]; then
+        echo ""
+        echo -e "${RED}✗ 无法读取 SQLite 版本（$py）${NC}"
+        exit 1
+    fi
+    if ! "$py" -c 'import sqlite3, sys; sys.exit(0 if sqlite3.sqlite_version_info >= (3, 43) else 1)' 2>/dev/null; then
+        echo ""
+        echo -e "${RED}✗ SQLite 版本过低: ${ver}（需要 >= 3.43）${NC}"
+        echo "  当前解释器: $py"
+        echo "  FTS5 contentless_delete 需要 SQLite 3.43+（2023-08 发布）。"
+        echo "  请升级 Python（推荐 Homebrew python@3.11）或使用自带较新 SQLite 的 Python 后重试。"
+        echo "  自查: $py -c 'import sqlite3; print(sqlite3.sqlite_version)'"
+        exit 1
+    fi
+    log_ok "SQLite: ${ver}（>= 3.43）"
 }
 
 install_project() {
@@ -188,6 +210,9 @@ setup_venv() {
         $PYTHON_CMD -m venv venv
         log_ok "虚拟环境创建完成"
     fi
+
+    # 以 venv 解释器为准再检查一次（可能复用了旧 venv）
+    check_sqlite ./venv/bin/python
 
     # 根据依赖数量预估安装时间（所有包均已固定版本，无需解析依赖树，主要耗时在下载和安装）
     local pkg_count

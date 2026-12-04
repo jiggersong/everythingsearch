@@ -1,5 +1,5 @@
 .PHONY: help index index-full start stop restart status enable disable
-.PHONY: index-enable index-disable index-status index-interval
+.PHONY: index-enable index-disable index-status index-interval index-gc
 
 PYTHON := ./venv/bin/python
 BOOTSTRAP_DOMAIN := gui/$(shell id -u)
@@ -30,6 +30,7 @@ help:
 	@echo "  ── 手动索引管理 ──"
 	@echo "  make index             手动执行增量索引"
 	@echo "  make index-full        手动执行全量重建索引（参数可控制是否保留缓存）（--full）ARGS=\"--resume --keep-caches\""
+	@echo "  make index-gc          索引垃圾回收 + VACUUM（默认 dry-run；执行用 ARGS=\"--apply\"）"
 	@echo ""
 	@echo "  ── 定时任务管理 ──"
 	@echo "  make enable            开启服务开机自启"
@@ -49,6 +50,10 @@ index:
 # Run full reindex (optional: make index-full ARGS="--keep-caches" or ARGS="--resume --keep-caches")
 index-full:
 	$(PYTHON) -m everythingsearch.incremental --full $(ARGS)
+
+# Garbage-collect caches and VACUUM index DBs (dry-run by default; ARGS="--apply" to run)
+index-gc:
+	$(PYTHON) scripts/index_gc.py $(ARGS)
 
 # Stop launchd-managed app service
 stop:

@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import re
@@ -5,6 +6,7 @@ import signal
 import sqlite3
 import time
 import unicodedata
+import zlib
 import yaml
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from multiprocessing import Process, Queue
@@ -19,6 +21,7 @@ from langchain_chroma import Chroma
 from langchain_core.documents import Document
 
 from everythingsearch.embedding_cache import CachedEmbeddings
+from everythingsearch.indexing.chunk_conversion import compact_title_path_for_settings
 from everythingsearch.indexing.path_utils import normalize_path, strip_lone_surrogates
 from everythingsearch.indexing.progress_estimator import estimate_tokens_from_texts
 from everythingsearch.indexing.scan_filters import excluded_dir_names, filter_walk_dirs
@@ -103,6 +106,32 @@ def _strip_lone_surrogates(text: str) -> str:
     return strip_lone_surrogates(text)
 
 
+#: 缓存结构版本；改缓存字段/语义时 +1。
+_SCAN_CACHE_SCHEMA_VERSION = "4"
+
+
+def _scan_cache_version() -> str:
+    """返回与"切块/解析配置"绑定的缓存版本。
+
+    缓存按 filepath + mtime 命中，但 mtime 不能反映 CHUNK_SIZE / MAX_CONTENT_LENGTH
+    等配置变化。把配置指纹写进缓存，避免改了切块参数后全量重建仍复用旧 chunk。
+    """
+    settings = get_settings()
+    raw = "|".join(
+        [
+            _SCAN_CACHE_SCHEMA_VERSION,
+            str(settings.chunk_size),
+            str(settings.chunk_overlap),
+            str(settings.max_content_length),
+            str(settings.title_path_max_depth),
+            str(settings.title_path_max_item_chars),
+            str(settings.title_path_max_chars),
+            str(settings.skip_aux_chunks_for_short_files),
+        ]
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
 def _init_scan_cache(conn: sqlite3.Connection):
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
@@ -110,37 +139,83 @@ def _init_scan_cache(conn: sqlite3.Connection):
         CREATE TABLE IF NOT EXISTS scan_cache (
             filepath TEXT PRIMARY KEY,
             mtime REAL,
+            size INTEGER,
             source_type TEXT,
-            chunks_json TEXT
+            chunks_json BLOB,
+            cache_version TEXT NOT NULL DEFAULT ''
         )
     """)
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(scan_cache)")}
+    if "cache_version" not in columns:
+        conn.execute(
+            "ALTER TABLE scan_cache ADD COLUMN cache_version TEXT NOT NULL DEFAULT ''"
+        )
+    if "size" not in columns:
+        conn.execute("ALTER TABLE scan_cache ADD COLUMN size INTEGER")
     conn.commit()
 
 
-def _load_cached_docs(conn: sqlite3.Connection, filepath: str, mtime: float) -> list[Document] | None:
-    """若缓存存在且 mtime 匹配，返回缓存的 Document 列表，否则返回 None"""
+def _load_cached_docs(
+    conn: sqlite3.Connection,
+    filepath: str,
+    mtime: float,
+    size: int | None = None,
+) -> list[Document] | None:
+    """若缓存存在、版本 + mtime + size 都匹配，返回缓存 Document，否则 None。"""
     row = conn.execute(
-        "SELECT mtime, chunks_json FROM scan_cache WHERE filepath = ?",
+        "SELECT cache_version, mtime, size, chunks_json FROM scan_cache WHERE filepath = ?",
         (filepath,),
     ).fetchone()
     if row is None:
         return None
-    cached_mtime, chunks_json = row
+    cached_version, cached_mtime, cached_size, chunks_json = row
+    if cached_version != _scan_cache_version():
+        return None
     # mtime 是浮点，文件系统/SQLite 读写可能带来极小误差
     if cached_mtime is None or abs(float(cached_mtime) - float(mtime)) > 0.01:
         return None
+    # 同 mtime 不同 size（rsync -t / 备份恢复）也视为变更
+    if size is not None and cached_size is not None and int(cached_size) != int(size):
+        return None
     try:
-        chunks = json.loads(chunks_json)
+        if isinstance(chunks_json, (bytes, bytearray)):
+            try:
+                payload = zlib.decompress(chunks_json).decode("utf-8")
+            except zlib.error:
+                payload = bytes(chunks_json).decode("utf-8")
+        else:
+            payload = chunks_json
+        chunks = json.loads(payload)
         return [Document(page_content=c["page_content"], metadata=c["metadata"]) for c in chunks]
-    except (json.JSONDecodeError, KeyError):
+    except (json.JSONDecodeError, KeyError, UnicodeDecodeError):
         return None
 
 
-def _save_cached_docs(conn: sqlite3.Connection, filepath: str, mtime: float, source_type: str, docs: list[Document], *, auto_commit: bool = True):
-    chunks = [{"page_content": d.page_content, "metadata": d.metadata} for d in docs]
+def _save_cached_docs(conn: sqlite3.Connection, filepath: str, mtime: float, source_type: str, docs: list[Document], *, size: int | None = None, auto_commit: bool = True):
+    # 只缓存索引真正会用的 title_path 深度（PDF 的 headings 列表可能有数千条，
+    # 索引侧本来就会 compact 到 3 条；缓存完整列表曾把 scan_cache 撑到 400 MB）。
+    chunks = []
+    for doc in docs:
+        metadata = dict(doc.metadata)
+        title_path = metadata.get("title_path")
+        if isinstance(title_path, (list, tuple)):
+            metadata["title_path"] = list(
+                compact_title_path_for_settings(tuple(title_path))
+            )
+        chunks.append({"page_content": doc.page_content, "metadata": metadata})
+    payload = json.dumps(chunks, ensure_ascii=False).encode("utf-8")
     conn.execute(
-        "INSERT OR REPLACE INTO scan_cache (filepath, mtime, source_type, chunks_json) VALUES (?, ?, ?, ?)",
-        (filepath, mtime, source_type, json.dumps(chunks, ensure_ascii=False)),
+        "INSERT OR REPLACE INTO scan_cache "
+        "(filepath, mtime, size, source_type, chunks_json, cache_version) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (
+            filepath,
+            mtime,
+            size,
+            source_type,
+            zlib.compress(payload, 6),
+            _scan_cache_version(),
+        ),
     )
     if auto_commit:
         conn.commit()
@@ -164,8 +239,12 @@ def build_documents_for_path_cached(
     filepath: str, mtime: float, source_type: str, conn: sqlite3.Connection | None
 ) -> list[Document]:
     """为单个文件构建 Document，优先使用扫描缓存。供全量/增量索引共用。"""
+    try:
+        size = os.path.getsize(filepath)
+    except OSError:
+        size = None
     if conn:
-        cached = _load_cached_docs(conn, filepath, mtime)
+        cached = _load_cached_docs(conn, filepath, mtime, size)
         if cached is not None:
             return cached
     if source_type == "file":
@@ -181,7 +260,7 @@ def build_documents_for_path_cached(
             return []
         docs = build_documents_for_mweb(filepath, content)
     if conn and docs:
-        _save_cached_docs(conn, filepath, mtime, source_type, docs)
+        _save_cached_docs(conn, filepath, mtime, source_type, docs, size=size)
     return docs
 
 
@@ -664,12 +743,15 @@ def scan_files(progress_reporter: IndexProgressReporter | None = None):
                         continue
 
                 try:
-                    mtime = os.path.getmtime(filepath)
+                    stat = os.stat(filepath)
+                    mtime = stat.st_mtime
+                    size = stat.st_size
                 except OSError:
                     mtime = 0
+                    size = None
 
                 if conn:
-                    cached = _load_cached_docs(conn, filepath, mtime)
+                    cached = _load_cached_docs(conn, filepath, mtime, size)
                     if cached is not None:
                         documents.extend(cached)
                         file_count += 1
@@ -688,7 +770,7 @@ def scan_files(progress_reporter: IndexProgressReporter | None = None):
                             )
                         continue
 
-                candidates.append((filepath, file, ext, mtime))
+                candidates.append((filepath, file, ext, mtime, size))
 
     # Phase 2: 并行处理未缓存文件，办公文档各自在独立子进程中读取
     if candidates:
@@ -697,12 +779,12 @@ def scan_files(progress_reporter: IndexProgressReporter | None = None):
         kb_interrupt = False
         try:
             future_to_info = {}
-            for filepath, filename, ext, mtime in candidates:
+            for filepath, filename, ext, mtime, size in candidates:
                 future = executor.submit(build_documents_for_file, filepath, filename, ext)
-                future_to_info[future] = (filepath, filename, ext, mtime)
+                future_to_info[future] = (filepath, filename, ext, mtime, size)
 
             for future in as_completed(future_to_info):
-                filepath, filename, ext, mtime = future_to_info[future]
+                filepath, filename, ext, mtime, size = future_to_info[future]
                 try:
                     file_docs = future.result()
                 except Exception:
@@ -712,7 +794,7 @@ def scan_files(progress_reporter: IndexProgressReporter | None = None):
                 file_count += 1
 
                 if conn and file_docs:
-                    _save_cached_docs(conn, filepath, mtime, "file", file_docs, auto_commit=False)
+                    _save_cached_docs(conn, filepath, mtime, "file", file_docs, size=size, auto_commit=False)
 
                 if progress_reporter:
                     progress_reporter.add_scanned_file(
@@ -901,12 +983,15 @@ def scan_mweb_notes(progress_reporter: IndexProgressReporter | None = None):
                 continue
             filepath = normalize_path(os.path.join(root, file))
             try:
-                mtime = os.path.getmtime(filepath)
+                stat = os.stat(filepath)
+                mtime = stat.st_mtime
+                size = stat.st_size
             except OSError:
                 mtime = 0
+                size = None
 
             if conn:
-                cached = _load_cached_docs(conn, filepath, mtime)
+                cached = _load_cached_docs(conn, filepath, mtime, size)
                 if cached is not None:
                     documents.extend(cached)
                     note_count += 1
@@ -924,7 +1009,7 @@ def scan_mweb_notes(progress_reporter: IndexProgressReporter | None = None):
                         )
                     continue
 
-            candidates.append((filepath, mtime))
+            candidates.append((filepath, mtime, size))
 
     # Phase 2: 并行处理未缓存笔记
     if candidates:
@@ -933,12 +1018,12 @@ def scan_mweb_notes(progress_reporter: IndexProgressReporter | None = None):
         kb_interrupt = False
         try:
             future_to_info = {}
-            for filepath, mtime in candidates:
+            for filepath, mtime, size in candidates:
                 future = executor.submit(_build_mweb_docs, filepath)
-                future_to_info[future] = (filepath, mtime)
+                future_to_info[future] = (filepath, mtime, size)
 
             for future in as_completed(future_to_info):
-                filepath, mtime = future_to_info[future]
+                filepath, mtime, size = future_to_info[future]
                 try:
                     note_docs = future.result()
                 except Exception:
@@ -948,7 +1033,7 @@ def scan_mweb_notes(progress_reporter: IndexProgressReporter | None = None):
                 note_count += 1
 
                 if conn and note_docs:
-                    _save_cached_docs(conn, filepath, mtime, "mweb", note_docs, auto_commit=False)
+                    _save_cached_docs(conn, filepath, mtime, "mweb", note_docs, size=size, auto_commit=False)
 
                 if progress_reporter:
                     progress_reporter.add_scanned_file(

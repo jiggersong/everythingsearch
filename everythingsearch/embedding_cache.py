@@ -4,6 +4,8 @@ import sqlite3
 import threading
 import time
 from array import array
+
+import numpy as np
 from dataclasses import dataclass
 from typing import Any
 from queue import Queue, Empty
@@ -21,6 +23,28 @@ from everythingsearch.infra.embed_rate_limiter import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def build_cache_key(
+    model: str,
+    dimensions: int | None,
+    storage_format: str,
+    text_type: str,
+) -> str:
+    """构造 embedding cache key（与历史格式保持完全一致）。"""
+    dim = str(dimensions) if dimensions else ""
+    return f"{model}|d={dim}|fmt={storage_format}|text_type={text_type}"
+
+
+def sanitize_embedding_text(text: str, max_chars: int) -> str:
+    """与 CachedEmbeddings._sanitize_texts 完全一致。"""
+    if not text or not text.strip():
+        return " "
+    return text[:max_chars] if len(text) > max_chars else text
+
+
+def hash_embedding_text(cache_key: str, text: str) -> str:
+    return hashlib.sha256(f"{cache_key}::{text}".encode("utf-8")).hexdigest()
 
 # 与 DashScope SDK / langchain 单批上限一致
 DASHSCOPE_EMBED_BATCH_SIZES: dict[str, int] = {
@@ -52,6 +76,9 @@ class ConnectionPool:
     def _create_connection(self) -> sqlite3.Connection:
         """创建新连接并启用 WAL 模式"""
         conn = sqlite3.connect(self.db_path, check_same_thread=False, timeout=self.timeout)
+        # 新库用 16KB 页：float16 向量（2 KB）一页可放多行，避免 4KB 页一行一个向量。
+        # 已有库该 PRAGMA 不生效，需要 DELETE journal + VACUUM 才能换页大小。
+        conn.execute("PRAGMA page_size=16384")
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA cache_size=10000")
@@ -105,8 +132,11 @@ class EmbeddingCache:
     """Thread-safe SQLite cache for embedding vectors with connection pool."""
 
     def __init__(self, db_path: str, max_connections: int = 5, *, storage_format: str = "blob_float32"):
-        if storage_format != "blob_float32":
-            raise ValueError(f"不支持的向量缓存格式: {storage_format}（当前仅 blob_float32）")
+        if storage_format not in ("blob_float32", "blob_float16"):
+            raise ValueError(
+                f"不支持的向量缓存格式: {storage_format}"
+                "（支持 blob_float32 / blob_float16）"
+            )
         self.db_path = db_path
         self._storage_format = storage_format
         self._pool = ConnectionPool(db_path, max_connections)
@@ -129,13 +159,16 @@ class EmbeddingCache:
 
     @staticmethod
     def _hash(cache_key: str, text: str) -> str:
-        return hashlib.sha256(f"{cache_key}::{text}".encode("utf-8")).hexdigest()
+        return hash_embedding_text(cache_key, text)
 
     def _vector_to_blob(self, vector: list[float]) -> bytes:
-        arr = array("f", vector)
-        return arr.tobytes()
+        if self._storage_format == "blob_float16":
+            return np.asarray(vector, dtype=np.float16).tobytes()
+        return array("f", vector).tobytes()
 
     def _blob_to_vector(self, blob: bytes) -> list[float]:
+        if self._storage_format == "blob_float16":
+            return np.frombuffer(blob, dtype=np.float16).astype(np.float32).tolist()
         arr = array("f")
         arr.frombytes(blob)
         return arr.tolist()
@@ -248,12 +281,16 @@ class CachedEmbeddings(DashScopeEmbeddings):
         object.__setattr__(
             self,
             "_document_cache_key",
-            f"{base_key}|text_type={document_text_type}",
+            build_cache_key(
+                model, embedding_dimensions, vector_storage_format, document_text_type
+            ),
         )
         object.__setattr__(
             self,
             "_query_cache_key",
-            f"{base_key}|text_type={query_text_type}",
+            build_cache_key(
+                model, embedding_dimensions, vector_storage_format, query_text_type
+            ),
         )
         object.__setattr__(
             self,
@@ -273,15 +310,10 @@ class CachedEmbeddings(DashScopeEmbeddings):
         object.__setattr__(self, "remote_batch_count", 0)
 
     def _sanitize_texts(self, texts: list[str]) -> list[str]:
-        safe_texts = []
-        for t in texts:
-            if not t or not t.strip():
-                safe_texts.append(" ")
-            elif len(t) > self._embed_max_chars:
-                safe_texts.append(t[: self._embed_max_chars])
-            else:
-                safe_texts.append(t)
-        return safe_texts
+        return [
+            sanitize_embedding_text(t, self._embed_max_chars)
+            for t in texts
+        ]
 
     def _remote_api_batch_size(self) -> int:
         return DASHSCOPE_EMBED_BATCH_SIZES.get(self.model, 25)
@@ -354,7 +386,7 @@ class CachedEmbeddings(DashScopeEmbeddings):
         return [cached[t] for t in safe_texts]
 
     def embed_query(self, text: str) -> list[float]:
-        safe = (text[: self._embed_max_chars] if text and len(text) > self._embed_max_chars else text) or " "
+        safe = sanitize_embedding_text(text, self._embed_max_chars)
         result = self._cache.get_many(self._query_cache_key, [safe])
         if result[safe] is not None:
             with self._stats_lock:

@@ -109,7 +109,7 @@ class NLSearchIntentParams(BaseModel):
     date_from: Optional[str] = None
     date_to: Optional[str] = None
     limit: Optional[int] = None
-    #: balanced=向量+关键词混合（默认）；exact_focus=用户明确要求字面/精确命中时，仅走关键词倒排（无命中时底层回退混合检索）
+    #: balanced=向量+关键词混合（默认）；exact_focus=用户明确要求字面/精确命中时，仅走关键词倒排（跳过稠密与 rerank）
     match_mode: Optional[Literal["balanced", "exact_focus"]] = None
     path_filter: Optional[str] = None
     filename_only: Optional[bool] = None

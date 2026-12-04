@@ -186,6 +186,20 @@ class TestEmbeddingCache:
         assert row is not None
         assert isinstance(row[0], (bytes, bytearray))
 
+    def test_float16_round_trip(self, temp_db):
+        """blob_float16 应只存一半字节并近似还原。"""
+        cache = EmbeddingCache(temp_db, storage_format="blob_float16")
+        vector = [0.1, -0.2, 0.3, 0.4]
+        cache.put_many("m", [("t", vector)])
+
+        result = cache.get_many("m", ["t"])["t"]
+        assert result == pytest.approx(vector, abs=1e-3)
+
+        conn = sqlite3.connect(temp_db)
+        blob = conn.execute("SELECT vector_blob FROM embeddings").fetchone()[0]
+        conn.close()
+        assert len(blob) == 4 * 2
+
     def test_thread_safety(self, temp_db):
         """测试线程安全"""
         cache = EmbeddingCache(temp_db, max_connections=5)

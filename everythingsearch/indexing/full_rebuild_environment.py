@@ -26,8 +26,10 @@ def _paths_for_plan(settings: Settings, plan: FullRebuildPlan) -> tuple[list[Pat
         Path(settings.index_state_db),
         Path(settings.rebuild_staging_path),
         Path(settings.rebuild_checkpoint_path),
-        Path(settings.persist_directory),
     ]
+    # flat 后端没有独立向量库；不要把 data/chroma_db 再创建/清理出来。
+    if getattr(settings, "dense_backend", "chroma") == "chroma":
+        derived.append(Path(settings.persist_directory))
     for path in derived:
         to_remove.append(path)
 
@@ -134,9 +136,11 @@ def prepare_full_rebuild_environment(settings: Settings, plan: FullRebuildPlan) 
     to_remove, _ = _paths_for_plan(settings, plan)
     for path in to_remove:
         if path == Path(settings.persist_directory):
-            shutil.rmtree(path, ignore_errors=True)
-            path.mkdir(parents=True, exist_ok=True)
-            logger.info("已清理 Dense 目录: %s", path)
+            # 双保险：只有 Chroma 后端才清理/重建 Dense 目录。
+            if getattr(settings, "dense_backend", "chroma") == "chroma":
+                shutil.rmtree(path, ignore_errors=True)
+                path.mkdir(parents=True, exist_ok=True)
+                logger.info("已清理 Dense 目录: %s", path)
             continue
         if path.suffix == ".db" or str(path).endswith(".db"):
             if path.is_file() or path.with_suffix(".db-wal").exists():

@@ -35,7 +35,7 @@ class TestEmbeddingSettings:
         with pytest.raises(InvalidSettingError):
             get_settings()
 
-    def test_float16_storage_format_rejected(self, monkeypatch):
+    def test_float16_storage_format_accepted(self, monkeypatch):
         monkeypatch.setattr(config, "EMBED_VECTOR_STORAGE_FORMAT", "blob_float16", raising=False)
-        with pytest.raises(InvalidSettingError):
-            get_settings()
+        settings = get_settings()
+        assert settings.embed_vector_storage_format == "blob_float16"

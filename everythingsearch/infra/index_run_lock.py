@@ -12,7 +12,7 @@ from typing import Literal
 
 logger = logging.getLogger(__name__)
 
-IndexRunMode = Literal["incremental", "full"]
+IndexRunMode = Literal["incremental", "full", "gc"]
 
 
 @dataclass(frozen=True)

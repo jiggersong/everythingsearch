@@ -179,3 +179,28 @@ def test_build_pipeline_index_removes_artifacts_on_success(monkeypatch, tmp_path
     assert ok is True
     assert not Path(settings.rebuild_staging_path).exists()
     assert not Path(settings.rebuild_checkpoint_path).exists()
+
+
+def test_prepare_full_rebuild_flat_skips_chroma_dir(tmp_path):
+    """flat 后端全量重建不应创建/清理 data/chroma_db。"""
+    from everythingsearch.indexing.full_rebuild_environment import (
+        prepare_full_rebuild_environment,
+    )
+    from everythingsearch.indexing.full_rebuild_plan import FullRebuildPlan
+
+    base = dict(
+        sparse_index_path=str(tmp_path / "sparse.db"),
+        index_state_db=str(tmp_path / "state.db"),
+        rebuild_staging_path=str(tmp_path / "staging.db"),
+        rebuild_checkpoint_path=str(tmp_path / "checkpoint.db"),
+        embedding_cache_path=str(tmp_path / "embedding.db"),
+        scan_cache_path=str(tmp_path / "scan.db"),
+        persist_directory=str(tmp_path / "chroma"),
+    )
+    flat = SimpleNamespace(**base, dense_backend="flat")
+    prepare_full_rebuild_environment(flat, FullRebuildPlan())
+    assert not (tmp_path / "chroma").exists()
+
+    chroma = SimpleNamespace(**base, dense_backend="chroma")
+    prepare_full_rebuild_environment(chroma, FullRebuildPlan())
+    assert (tmp_path / "chroma").is_dir()

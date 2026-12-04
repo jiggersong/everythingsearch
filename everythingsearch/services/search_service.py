@@ -79,6 +79,10 @@ class SearchService:
 
         return SearchExecutionResult(query=query, results=results)
 
+    def dense_health(self) -> tuple[str, int]:
+        """返回稠密索引的 (status, document_count)，供健康检查使用。"""
+        return self._pipeline.dense_health()
+
     def shutdown_pipeline(self, wait: bool = False) -> None:
         """释放底层搜索管线资源（线程池）。
 

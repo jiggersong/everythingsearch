@@ -10,7 +10,6 @@ from typing import Any
 from everythingsearch.infra.settings import Settings, get_settings
 from everythingsearch.request_validation import SearchRequest
 from everythingsearch.retrieval.aggregation import DefaultFileAggregator
-from everythingsearch.retrieval.dense_retriever import ChromaDenseRetriever
 from everythingsearch.retrieval.embedding import DashScopeEmbeddingProvider
 from everythingsearch.retrieval.fusion import RRFCandidateFusion
 from everythingsearch.retrieval.query_planner import DefaultQueryPlanner
@@ -39,7 +38,20 @@ class SearchPipeline:
 
         # 召回层
         self._sparse_retriever = SQLiteSparseRetriever(self._settings)
-        self._dense_retriever = ChromaDenseRetriever(self._settings, self._embedding)
+        if getattr(self._settings, "dense_backend", "flat") == "chroma":
+            from everythingsearch.retrieval.dense_retriever import ChromaDenseRetriever
+
+            self._dense_retriever = ChromaDenseRetriever(
+                self._settings, self._embedding
+            )
+        else:
+            from everythingsearch.retrieval.flat_dense_retriever import (
+                FlatDenseRetriever,
+            )
+
+            self._dense_retriever = FlatDenseRetriever(
+                self._settings, self._embedding
+            )
 
         # 融合与重排层
         self._fusion = RRFCandidateFusion(self._settings)
@@ -77,6 +89,13 @@ class SearchPipeline:
             except TypeError:
                 # Python < 3.9 的 ThreadPoolExecutor.shutdown 不支持 cancel_futures
                 ex.shutdown(wait=wait)
+
+    def dense_health(self) -> tuple[str, int]:
+        """返回 (status, document_count)，供健康检查使用。"""
+        health = getattr(self._dense_retriever, "health", None)
+        if health is None:
+            return ("error: dense retriever has no health()", 0)
+        return health()
 
     def search(self, request: SearchRequest) -> list[dict[str, Any]]:
         """执行完整搜索链路，并返回兼容旧 API 的字典列表。"""

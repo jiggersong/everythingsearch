@@ -83,7 +83,7 @@ EMBEDDING_MODEL = "text-embedding-v4"
 EMBEDDING_DIMENSIONS = 1024
 EMBEDDING_DOCUMENT_TEXT_TYPE = "document"
 EMBEDDING_QUERY_TEXT_TYPE = "query"
-EMBED_VECTOR_STORAGE_FORMAT = "blob_float32"
+EMBED_VECTOR_STORAGE_FORMAT = "blob_float16"
 # text-embedding-v4 中国内地官方限速（v1~v4 共用）：RPS 30、TPM 1,200,000（仅输入 Token）
 # 见 https://help.aliyun.com/zh/model-studio/rate-limit ；客户端默认略低于官方上限以留余量
 EMBED_RATE_RPS_LIMIT = 28
@@ -102,9 +102,10 @@ SPARSE_INDEX_BATCH_SIZE = 5000
 SPARSE_CHECKPOINT_INTERVAL = 5000
 SPARSE_TOKENIZE_WORKERS = 0
 SPARSE_BULK_PRAGMA_FAST = True
+# 兼容保留：contentless 写入始终按 rowid 清理旧 FTS 行（O(log N)），此开关不再跳过删除。
 SPARSE_SKIP_FTS_DELETE_ON_FRESH = True
 
-# Dense 写入（Chroma upsert 外层批大小，实际上限 50；与 Sparse / Embedding API 批次解耦）
+# Dense 写入（embedding/写入外层批大小，实际上限 50；与 Sparse / Embedding API 批次解耦）
 INDEXER_BATCH_SIZE = 50
 
 CHUNK_SIZE = 500
@@ -161,3 +162,6 @@ def get_target_dirs():
     if isinstance(t, (list, tuple)):
         return [str(d).rstrip("/") for d in t if d]
     return [str(t).rstrip("/")] if t else []
+
+# 稠密检索后端："flat"（默认）或 "chroma"（回退）
+DENSE_BACKEND = "flat"

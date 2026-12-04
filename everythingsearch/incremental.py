@@ -63,7 +63,6 @@ from everythingsearch.infra.index_run_lock import IndexRunLock, read_index_run_l
 from everythingsearch.indexing.sparse_index_writer import SQLiteSparseIndexWriter
 from everythingsearch.indexing.dense_index_writer import ChromaDenseIndexWriter
 from everythingsearch.retrieval.embedding import DashScopeEmbeddingProvider
-import chromadb
 
 logger = logging.getLogger(__name__)
 
@@ -73,26 +72,72 @@ def _init_state_db(conn: sqlite3.Connection):
         CREATE TABLE IF NOT EXISTS file_index (
             filepath TEXT PRIMARY KEY,
             mtime REAL,
+            size INTEGER,
             source_type TEXT,
             indexed_at REAL
         )
     """)
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(file_index)")}
+    if "size" not in columns:
+        # 旧状态库没有 size：先补列；下一轮扫描时按磁盘 stat 回填。
+        conn.execute("ALTER TABLE file_index ADD COLUMN size INTEGER")
     conn.commit()
 
 
-def _load_db_state(conn: sqlite3.Connection) -> dict[str, tuple[float, str]]:
+def _load_db_state(conn: sqlite3.Connection) -> dict[str, tuple[float, int | None, str]]:
     """Load all tracked files from the state database."""
-    rows = conn.execute("SELECT filepath, mtime, source_type FROM file_index").fetchall()
-    return {row[0]: (row[1], row[2]) for row in rows}
+    rows = conn.execute(
+        "SELECT filepath, mtime, size, source_type FROM file_index"
+    ).fetchall()
+    return {row[0]: (row[1], row[2], row[3]) for row in rows}
+
+
+def _diff_disk_vs_state(
+    conn: sqlite3.Connection,
+    disk_all: dict[str, tuple[float, int, str]],
+    db_state: dict[str, tuple[float, int | None, str]],
+) -> tuple[list[str], list[str], list[str]]:
+    """对比磁盘与状态库，返回 (新增, 修改, 删除)。
+
+    修改判定同时看 mtime 与 size：`rsync -t`、备份恢复等场景可能保留 mtime
+    但改变内容/大小。旧状态库没有 size（None）时先回填，避免误判。
+    """
+    new_paths: list[str] = []
+    modified_paths: list[str] = []
+    deleted_paths: list[str] = []
+
+    for fp, (mtime, size, stype) in disk_all.items():
+        old = db_state.get(fp)
+        if old is None:
+            new_paths.append(fp)
+            continue
+        old_mtime, old_size, old_stype = old
+        if old_size is None:
+            conn.execute(
+                "UPDATE file_index SET size = ? WHERE filepath = ?", (size, fp)
+            )
+            db_state[fp] = (old_mtime, size, old_stype)
+            if abs(old_mtime - mtime) > 0.01:
+                modified_paths.append(fp)
+            continue
+        if abs(old_mtime - mtime) > 0.01 or int(old_size) != int(size):
+            modified_paths.append(fp)
+
+    for fp in db_state:
+        if fp not in disk_all:
+            deleted_paths.append(fp)
+
+    return new_paths, modified_paths, deleted_paths
 
 
 def _delete_chunks(collection, filepath: str, sparse_writer: SQLiteSparseIndexWriter = None):
-    """Delete all ChromaDB and FTS5 chunks belonging to a file."""
+    """Delete all dense (if any) and FTS5 chunks belonging to a file."""
     file_id = generate_file_id(filepath)
-    try:
-        collection.delete(where={"file_id": file_id})
-    except Exception as exc:
-        raise RuntimeError(f"删除 Dense 索引失败: {filepath}") from exc
+    if collection is not None:
+        try:
+            collection.delete(where={"file_id": file_id})
+        except Exception as exc:
+            raise RuntimeError(f"删除 Dense 索引失败: {filepath}") from exc
     
     if sparse_writer:
         try:
@@ -100,7 +145,9 @@ def _delete_chunks(collection, filepath: str, sparse_writer: SQLiteSparseIndexWr
             # Since we only have file_id in pipeline_indexer, let's generate it
             sparse_writer.delete_file(file_id)
         except Exception as e:
-            logger.warning(f"删除 Sparse 索引失败 {filepath}: {e}")
+            # 不能只告警：Dense 已删、Sparse 未删会留下幽灵 chunk；
+            # 抛出后本轮中止，状态库不更新，下一轮会重试。
+            raise RuntimeError(f"删除 Sparse 索引失败: {filepath}") from e
 
 
 def _reload_app_service_after_indexing() -> None:
@@ -135,6 +182,10 @@ def run_incremental():
         _run_incremental_impl()
     except KeyboardInterrupt:
         logger.warning("用户中断，索引已停止。")
+        sys.exit(1)
+    except Exception as exc:  # noqa: BLE001 - 顶层收口为一行摘要 + 非零退出
+        logger.error("增量索引失败: %s", exc)
+        logger.debug("增量索引失败详情", exc_info=True)
         sys.exit(1)
     finally:
         lock.release()
@@ -191,19 +242,11 @@ def _run_incremental_impl():
     disk_all = {**disk_files, **disk_mweb}
     db_state = _load_db_state(conn)
 
-    new_paths = []
-    modified_paths = []
-    deleted_paths = []
-
-    for fp, (mtime, stype) in disk_all.items():
-        if fp not in db_state:
-            new_paths.append(fp)
-        elif abs(db_state[fp][0] - mtime) > 0.01:
-            modified_paths.append(fp)
-
-    for fp in db_state:
-        if fp not in disk_all:
-            deleted_paths.append(fp)
+    new_paths, modified_paths, deleted_paths = _diff_disk_vs_state(
+        conn, disk_all, db_state
+    )
+    # size 回填的 UPDATE 必须在“无变更提前返回”之前落盘。
+    conn.commit()
 
     logger.info("变更统计: 新增=%s, 修改=%s, 删除=%s", len(new_paths), len(modified_paths), len(deleted_paths))
     logger.info(
@@ -237,27 +280,32 @@ def _run_incremental_impl():
         historical_chunks_per_file=chunks_per_file,
     )
 
-    client = chromadb.PersistentClient(path=settings.persist_directory)
-    existing_collections = [c.name for c in client.list_collections()]
+    dense_backend = getattr(settings, "dense_backend", "chroma")
+    collection = None
+    if dense_backend == "chroma":
+        import chromadb
 
-    if "local_files" not in existing_collections:
-        logger.warning("现有 Dense collection 不存在，增量更新无法执行，将切换为全量索引构建。")
-        conn.close()
-        from everythingsearch.indexing.pipeline_indexer import build_pipeline_index
+        client = chromadb.PersistentClient(path=settings.persist_directory)
+        existing_collections = [c.name for c in client.list_collections()]
 
-        fallback_plan = FullRebuildPlan.keep_caches_for_fallback()
-        with suspend_search_service_for_rebuild(settings.port):
-            prepare_full_rebuild_environment(settings, fallback_plan)
-            if build_pipeline_index(
-                initial_scale_snapshot=scale_snapshot,
-                transition_reason="Dense collection 不存在",
-                full_rebuild_plan=fallback_plan,
-            ):
-                _rebuild_state_db()
-            else:
-                logger.error("全量索引构建未完成，跳过状态库重建。")
-                sys.exit(1)
-        return
+        if "local_files" not in existing_collections:
+            logger.warning("现有 Dense collection 不存在，增量更新无法执行，将切换为全量索引构建。")
+            conn.close()
+            from everythingsearch.indexing.pipeline_indexer import build_pipeline_index
+
+            fallback_plan = FullRebuildPlan.keep_caches_for_fallback()
+            with suspend_search_service_for_rebuild(settings.port):
+                prepare_full_rebuild_environment(settings, fallback_plan)
+                if build_pipeline_index(
+                    initial_scale_snapshot=scale_snapshot,
+                    transition_reason="Dense collection 不存在",
+                    full_rebuild_plan=fallback_plan,
+                ):
+                    _rebuild_state_db()
+                else:
+                    logger.error("全量索引构建未完成，跳过状态库重建。")
+                    sys.exit(1)
+            return
 
     reporter = IndexProgressReporter("增量索引更新", logger)
     reporter.start(
@@ -271,10 +319,16 @@ def _run_incremental_impl():
         estimate,
     )
 
-    collection = client.get_collection("local_files")
+    if dense_backend == "chroma":
+        collection = client.get_collection("local_files")
 
     dense_embedding_provider = DashScopeEmbeddingProvider(settings)
-    dense_writer = ChromaDenseIndexWriter(settings, dense_embedding_provider)
+    if dense_backend == "flat":
+        from everythingsearch.indexing.dense_index_writer import FlatDenseIndexWriter
+
+        dense_writer = FlatDenseIndexWriter(settings, dense_embedding_provider)
+    else:
+        dense_writer = ChromaDenseIndexWriter(settings, dense_embedding_provider)
 
     sparse_writer = SQLiteSparseIndexWriter(settings)
 
@@ -319,18 +373,17 @@ def _run_incremental_impl():
             len(new_paths),
         )
 
-        # Phase A: 删除修改文件的旧索引 chunks（先删后读，避免索引残留）
-        for fp in to_index:
-            if fp in db_state:
-                _delete_chunks(collection, fp, sparse_writer)
-
-        # Phase B: 并行读取所有文件并构建 Document
+        # Phase A: 并行读取所有文件并构建 Document。
+        # 先读后删：只有读取成功的文件才会在 Phase B 删除旧索引；
+        # 解析失败时保留旧索引且不更新状态库，避免"旧索引已删、新索引没写、
+        # 状态库却标记已索引"导致该文件永久不可搜。
         all_docs: dict[str, list] = {}
+        read_failed: set[str] = set()
 
         def _read_one(fp: str):
-            mtime, stype = disk_all[fp]
+            mtime, _size, stype = disk_all[fp]
             # 并行解析阶段故意不传 scan_cache_conn：
-            #   1) to_index 仅含新增/修改文件，其 mtime 已变，读缓存必然 miss；
+            #   1) to_index 含新增/修改文件（mtime 或 size 变化），缓存可能 miss；
             #   2) SQLite 连接不宜跨 ThreadPoolExecutor worker 共享（线程不安全）；
             #   3) 扫描缓存的写回集中在下方 Phase C 串行阶段（见 _save_cached_docs）。
             return build_documents_for_path_cached(fp, mtime, stype, conn=None)
@@ -346,19 +399,39 @@ def _run_incremental_impl():
                         docs = future.result(timeout=FILE_READ_TIMEOUT * 2) or []
                         all_docs[fp] = docs
                     except Exception:
+                        logger.exception("解析失败，保留旧索引并跳过状态更新: %s", fp)
+                        read_failed.add(fp)
                         docs = []
                         all_docs[fp] = docs
                     reporter.add_scanned_file(len(docs), 0)
 
+        # Phase B: 只对"读取成功"的修改文件删除旧索引 chunks
+        for fp in to_index:
+            if fp in read_failed:
+                continue
+            if fp in db_state:
+                _delete_chunks(collection, fp, sparse_writer)
+
         # Phase C: 串行写入索引 (Embedding API + Sparse + 状态更新)
         reporter.update_phase("写入索引")
         for i, fp in enumerate(to_index):
-            mtime, stype = disk_all[fp]
+            mtime, size, stype = disk_all[fp]
+
+            # 解析失败：保留旧索引，不写 scan_cache / file_index，下一轮会重试。
+            if fp in read_failed:
+                reporter.add_failed_file()
+                if (i + 1) % 20 == 0 or i == len(to_index) - 1:
+                    conn.commit()
+                continue
+
             docs = all_docs[fp]
 
             # 写回扫描缓存
             if scan_cache_conn and docs:
-                _save_cached_docs(scan_cache_conn, fp, mtime, stype, docs, auto_commit=False)
+                _save_cached_docs(
+                    scan_cache_conn, fp, mtime, stype, docs,
+                    size=size, auto_commit=False,
+                )
 
             if docs:
                 file_estimated_tokens = estimate_tokens_from_texts([doc.page_content for doc in docs])
@@ -389,7 +462,8 @@ def _run_incremental_impl():
                 sparse_ok = True
                 if chunks_to_write:
                     try:
-                        sparse_writer.upsert_chunks(chunks_to_write)
+                        # 参数仅为兼容保留；writer 会按 rowid 清理旧 FTS 行（O(log N)）。
+                        sparse_writer.upsert_chunks(chunks_to_write, skip_fts_delete=True)
                         reporter.add_sparse_chunks(len(chunks_to_write))
                     except Exception as e:
                         logger.error("写入 Sparse 索引失败 %s: %s", os.path.basename(fp), e)
@@ -412,8 +486,10 @@ def _run_incremental_impl():
                 reporter.add_skipped_file()
 
             conn.execute(
-                "INSERT OR REPLACE INTO file_index (filepath, mtime, source_type, indexed_at) VALUES (?, ?, ?, ?)",
-                (fp, mtime, stype, time.time()),
+                "INSERT OR REPLACE INTO file_index "
+                "(filepath, mtime, size, source_type, indexed_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (fp, mtime, size, stype, time.time()),
             )
 
             if (i + 1) % 20 == 0 or i == len(to_index) - 1:
@@ -457,10 +533,12 @@ def _rebuild_state_db():
     disk_mweb = scan_mweb_notes_for_index()
     now = time.time()
 
-    for fp, (mtime, stype) in {**disk_files, **disk_mweb}.items():
+    for fp, (mtime, size, stype) in {**disk_files, **disk_mweb}.items():
         conn.execute(
-            "INSERT OR REPLACE INTO file_index (filepath, mtime, source_type, indexed_at) VALUES (?, ?, ?, ?)",
-            (fp, mtime, stype, now),
+            "INSERT OR REPLACE INTO file_index "
+            "(filepath, mtime, size, source_type, indexed_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (fp, mtime, size, stype, now),
         )
     conn.commit()
     conn.close()

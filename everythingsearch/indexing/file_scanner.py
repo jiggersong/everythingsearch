@@ -9,11 +9,11 @@ from everythingsearch.indexing.scan_filters import excluded_dir_names, filter_wa
 from everythingsearch.infra.settings import get_settings, require_target_dirs
 
 
-def scan_disk_files_for_index() -> dict[str, tuple[float, str]]:
+def scan_disk_files_for_index() -> dict[str, tuple[float, int, str]]:
     """扫描普通索引目录，返回文件路径到 mtime/source_type 的映射。
 
     Returns:
-        dict[str, tuple[float, str]]: `{filepath: (mtime, "file")}` 映射。
+        dict[str, tuple[float, int, str]]: `{filepath: (mtime, size, "file")}` 映射。
 
     Raises:
         MissingRequiredSettingError: 未配置 TARGET_DIR 时由 `require_target_dirs` 抛出。
@@ -24,7 +24,7 @@ def scan_disk_files_for_index() -> dict[str, tuple[float, str]]:
     """
     settings = get_settings()
     blocked_dirs = excluded_dir_names(settings)
-    result: dict[str, tuple[float, str]] = {}
+    result: dict[str, tuple[float, int, str]] = {}
     for target_dir in require_target_dirs(settings):
         if not os.path.isdir(target_dir):
             continue
@@ -42,24 +42,24 @@ def scan_disk_files_for_index() -> dict[str, tuple[float, str]]:
                 ):
                     continue
                 try:
-                    mtime = os.path.getmtime(filepath)
+                    stat = os.stat(filepath)
                 except OSError:
                     continue
-                result[filepath] = (mtime, "file")
+                result[filepath] = (stat.st_mtime, stat.st_size, "file")
     return result
 
 
-def scan_mweb_notes_for_index() -> dict[str, tuple[float, str]]:
+def scan_mweb_notes_for_index() -> dict[str, tuple[float, int, str]]:
     """扫描 MWeb 导出目录，返回笔记路径到 mtime/source_type 的映射。
 
     Returns:
-        dict[str, tuple[float, str]]: `{filepath: (mtime, "mweb")}` 映射。
+        dict[str, tuple[float, int, str]]: `{filepath: (mtime, size, "mweb")}` 映射。
 
     Core logic:
         仅在启用 MWeb 且导出目录存在时扫描 `.md` 文件；不读取正文。
     """
     settings = get_settings()
-    result: dict[str, tuple[float, str]] = {}
+    result: dict[str, tuple[float, int, str]] = {}
     if not settings.enable_mweb:
         return result
     mweb_dir = settings.mweb_dir
@@ -73,8 +73,8 @@ def scan_mweb_notes_for_index() -> dict[str, tuple[float, str]]:
                 continue
             filepath = normalize_path(os.path.join(root, filename))
             try:
-                mtime = os.path.getmtime(filepath)
+                stat = os.stat(filepath)
             except OSError:
                 continue
-            result[filepath] = (mtime, "mweb")
+            result[filepath] = (stat.st_mtime, stat.st_size, "mweb")
     return result

@@ -77,3 +77,41 @@ def test_dense_index_writer_delete(mock_settings, sample_chunks):
     
     col = writer._client.get_collection("local_files")
     assert col.count() == 0
+
+
+def test_flat_dense_writer_only_embeds_without_chroma():
+    from types import SimpleNamespace
+    from everythingsearch.indexing.dense_index_writer import FlatDenseIndexWriter, create_dense_index_writer
+
+    seen = {"texts": []}
+
+    class FakeEmbedding:
+        def embed_documents(self, texts):
+            seen["texts"].extend(texts)
+            return [[0.1] * 4 for _ in texts]
+
+    chunk = IndexedChunk(
+        chunk_id="c1",
+        file_id="f1",
+        filepath="/tmp/test1.md",
+        filename="test1.md",
+        source_type="file",
+        filetype=".md",
+        chunk_type="content",
+        title_path=(),
+        content="x",
+        embedding_text="embed me",
+        sparse_text="x",
+        chunk_index=0,
+        mtime=1.0,
+        ctime=1.0,
+        metadata={},
+    )
+    settings = SimpleNamespace(dense_backend="flat", persist_directory="/tmp/unused-chroma")
+    writer = create_dense_index_writer(settings, FakeEmbedding())
+    assert isinstance(writer, FlatDenseIndexWriter)
+
+    writer.upsert_chunks([chunk])
+    writer.delete_file("f1")  # no-op, must not raise
+
+    assert seen["texts"] == ["embed me"]

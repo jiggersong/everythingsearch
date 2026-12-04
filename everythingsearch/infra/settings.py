@@ -87,6 +87,8 @@ class Settings:
     sparse_content_weight: float
 
     # 稠密检索与融合 (Dense & Fusion)
+    #: "flat"（NumPy 精确索引，默认）或 "chroma"（旧后端，保留用于回退）。
+    dense_backend: str
     dense_top_k: int
     fusion_top_k: int
     rrf_k: int
@@ -283,6 +285,7 @@ def _load_settings() -> Settings:
         sparse_path_weight=_load_float(local_config, "SPARSE_PATH_WEIGHT", default=3.0),
         sparse_heading_weight=_load_float(local_config, "SPARSE_HEADING_WEIGHT", default=4.0),
         sparse_content_weight=_load_float(local_config, "SPARSE_CONTENT_WEIGHT", default=1.0),
+        dense_backend=_load_str(local_config, "DENSE_BACKEND", default="flat").strip().lower(),
         dense_top_k=_load_int(local_config, "DENSE_TOP_K", default=120),
         fusion_top_k=_load_int(local_config, "FUSION_TOP_K", default=200),
         rrf_k=_load_int(local_config, "RRF_K", default=60),
@@ -534,6 +537,8 @@ def _validate_settings(settings: Settings) -> None:
         raise InvalidSettingError("MAX_CONTENT_LENGTH 必须大于 0")
     if settings.search_timeout_seconds < 0:
         raise InvalidSettingError("SEARCH_TIMEOUT_SECONDS 必须大于等于 0")
+    if settings.dense_backend not in ("flat", "chroma"):
+        raise InvalidSettingError("DENSE_BACKEND 仅支持 flat 或 chroma")
     if settings.search_top_k <= 0:
         raise InvalidSettingError("SEARCH_TOP_K 必须大于 0")
     if not 0 <= settings.score_threshold <= 1:
@@ -542,9 +547,9 @@ def _validate_settings(settings: Settings) -> None:
         raise InvalidSettingError("KEYWORD_FREQ_BONUS 必须位于 0 到 1 之间")
     if settings.embedding_dimensions is not None and settings.embedding_dimensions <= 0:
         raise InvalidSettingError("EMBEDDING_DIMENSIONS 必须大于 0")
-    if settings.embed_vector_storage_format != "blob_float32":
+    if settings.embed_vector_storage_format not in ("blob_float32", "blob_float16"):
         raise InvalidSettingError(
-            "EMBED_VECTOR_STORAGE_FORMAT 当前仅支持 blob_float32（float16 尚未启用）"
+            "EMBED_VECTOR_STORAGE_FORMAT 仅支持 blob_float32 或 blob_float16"
         )
     if settings.embed_rate_rps_limit <= 0:
         raise InvalidSettingError("EMBED_RATE_RPS_LIMIT 必须大于 0")

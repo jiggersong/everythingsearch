@@ -29,6 +29,20 @@ class SQLiteSparseRetriever:
         self._path_weight = settings.sparse_path_weight
         self._heading_weight = settings.sparse_heading_weight
         self._content_weight = settings.sparse_content_weight
+        # 新 schema（contentless）用 rowid 关联；旧 schema 用 chunk_id 兼容回退。
+        self._join_on_rowid = self._detect_fts_schema()
+
+    def _detect_fts_schema(self) -> bool:
+        """返回 True 表示 FTS 为 contentless（按 rowid 关联）。"""
+        try:
+            uri = f"file:{self._db_path}?mode=ro"
+            with sqlite3.connect(uri, uri=True, timeout=5.0) as conn:
+                row = conn.execute(
+                    "SELECT sql FROM sqlite_master WHERE name = 'sparse_chunks_fts'"
+                ).fetchone()
+            return not row or "contentless_delete" in (row[0] or "").lower()
+        except sqlite3.Error:
+            return True
 
     def _get_connection(self) -> sqlite3.Connection:
         """获取只读数据库连接。"""
@@ -53,6 +67,11 @@ class SQLiteSparseRetriever:
                 # FTS5 的 bm25 函数分数越小代表越相关。但为了后续 RRF 融合统一“分数越大越相关”，
                 # 我们可以取其负值或原样排序并在返回时转换，这里我们在 SQL 中就 ORDER BY bm25_score (升序)。
                 
+                join_clause = (
+                    "c.rowid = f.rowid"
+                    if self._join_on_rowid
+                    else "c.chunk_id = f.chunk_id"
+                )
                 query_sql = f"""
                     SELECT
                         c.chunk_id, c.file_id, c.filepath, c.filename,
@@ -61,7 +80,7 @@ class SQLiteSparseRetriever:
                         c.mtime,
                         bm25(sparse_chunks_fts, ?, ?, ?, ?) AS bm25_score
                     FROM sparse_chunks_fts f
-                    JOIN sparse_chunks c ON c.chunk_id = f.chunk_id
+                    JOIN sparse_chunks c ON {join_clause}
                     WHERE sparse_chunks_fts MATCH ?
                 """
                 

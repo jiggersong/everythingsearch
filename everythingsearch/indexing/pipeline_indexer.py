@@ -55,6 +55,12 @@ logger = logging.getLogger(__name__)
 MAX_DENSE_INDEX_BATCH_SIZE = 50
 
 
+def _reset_dense_backend(settings) -> None:
+    """flat 后端没有独立向量库；只有 chroma 后端需要 reset collection。"""
+    if getattr(settings, "dense_backend", "chroma") == "chroma":
+        reset_dense_collection(settings.persist_directory)
+
+
 def _calculate_dense_batch_size(configured_batch_size: int) -> int:
     return max(1, min(configured_batch_size, MAX_DENSE_INDEX_BATCH_SIZE))
 
@@ -266,7 +272,7 @@ def build_pipeline_index(
             if sparse_db_path.exists():
                 sparse_db_path.unlink()
                 logger.info("已删除旧的 Sparse DB: %s", sparse_db_path)
-            reset_dense_collection(settings.persist_directory)
+            _reset_dense_backend(settings)
 
         reporter.update_phase("扫描与解析文件")
         chunks_to_write = _scan_and_convert_chunks(settings, reporter)
@@ -274,7 +280,7 @@ def build_pipeline_index(
             logger.warning("未扫描到任何文档内容，将创建空索引。")
             cleanup_rebuild_artifacts(settings)
             SQLiteSparseIndexWriter(settings)
-            reset_dense_collection(settings.persist_directory)
+            _reset_dense_backend(settings)
             reporter.finish()
             return True
 
@@ -298,7 +304,12 @@ def build_pipeline_index(
     sparse_checkpoint_interval = settings.sparse_checkpoint_interval
     sparse_writer = SQLiteSparseIndexWriter(settings)
     embedding_provider = DashScopeEmbeddingProvider(settings)
-    dense_writer = ChromaDenseIndexWriter(settings, embedding_provider)
+    if getattr(settings, "dense_backend", "chroma") == "flat":
+        from everythingsearch.indexing.dense_index_writer import FlatDenseIndexWriter
+
+        dense_writer = FlatDenseIndexWriter(settings, embedding_provider)
+    else:
+        dense_writer = ChromaDenseIndexWriter(settings, embedding_provider)
     skip_sparse_optimize = bool(full_rebuild_plan and full_rebuild_plan.skip_sparse_optimize)
 
     if resume is None or resume.phase == PHASE_SPARSE:
@@ -345,7 +356,7 @@ def build_pipeline_index(
     elif resume.phase == PHASE_DENSE:
         dense_batch_start = resume.dense_batch_end
         if dense_batch_start == 0:
-            reset_dense_collection(settings.persist_directory)
+            _reset_dense_backend(settings)
 
     try:
         reporter.update_phase("Dense Index 写入")

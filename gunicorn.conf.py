@@ -23,6 +23,8 @@ worker_class = "sync"
 
 # 由下方 logconfig_dict 接管；勿再传 --access-logfile / --error-logfile。
 accesslog = None
+# 访问日志加请求耗时（%(D)s = 微秒），便于定位慢请求。
+access_log_format = '%(h)s %(l)s %(u)s %(t)s "%(r)s" %(s)s %(b)s %(D)sus "%(f)s" "%(a)s"'
 
 logconfig_dict = {
     "version": 1,
@@ -59,6 +61,16 @@ logconfig_dict = {
             "encoding": "utf-8",
             "delay": True,
         },
+        "app_info": {
+            "class": "logging.handlers.TimedRotatingFileHandler",
+            "formatter": "generic",
+            "filename": os.path.join(_LOG_DIR, "app_info.log"),
+            "when": "midnight",
+            "interval": 1,
+            "backupCount": 30,
+            "encoding": "utf-8",
+            "delay": True,
+        },
         "console": {
             "class": "logging.StreamHandler",
             "formatter": "generic",
@@ -74,6 +86,13 @@ logconfig_dict = {
         "gunicorn.access": {
             "level": "INFO",
             "handlers": ["access_file"],
+            "propagate": False,
+        },
+        # 应用自身日志（QueryPlan/Recall/Fusion/flat 构建等）落盘；
+        # 之前 root=WARNING 导致这些 INFO 全部丢失。
+        "everythingsearch": {
+            "level": "INFO",
+            "handlers": ["app_info"],
             "propagate": False,
         },
     },

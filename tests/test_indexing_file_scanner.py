@@ -29,7 +29,7 @@ class TestIndexingFileScanner:
         result = file_scanner.scan_disk_files_for_index()
 
         assert list(result.keys()) == [str(docs_dir / "a.md")]
-        assert list(result.values())[0][1] == "file"
+        assert list(result.values())[0][2] == "file"
 
     def test_scan_mweb_notes_respects_enable_flag(self, monkeypatch, tmp_path):
         """MWeb 未启用时不扫描目录。"""
@@ -53,7 +53,7 @@ class TestIndexingFileScanner:
         result = file_scanner.scan_mweb_notes_for_index()
 
         assert list(result.keys()) == [str(mweb_dir / "note.md")]
-        assert list(result.values())[0][1] == "mweb"
+        assert list(result.values())[0][2] == "mweb"
 
     def test_scan_disk_files_skips_dependency_and_build_dirs(self, monkeypatch, tmp_path):
         """依赖目录与构建产物目录必须整目录跳过，不进入索引盘点。"""

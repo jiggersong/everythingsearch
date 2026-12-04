@@ -148,20 +148,45 @@ class SQLiteSparseIndexWriter:
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_sparse_chunks_file_id ON sparse_chunks(file_id)"
                 )
-                conn.execute(
-                    """
-                    CREATE VIRTUAL TABLE IF NOT EXISTS sparse_chunks_fts USING fts5(
-                        filename,
-                        path_text,
-                        heading_text,
-                        content_text,
-                        chunk_id UNINDEXED,
-                        file_id UNINDEXED,
-                        tokenize = 'unicode61'
+                # contentless FTS：不再把分词后的正文（约占 164 MiB）存第二份。
+                # contentless_delete=1 让删除按 rowid 走 O(log N)，不再全表扫。
+                try:
+                    conn.execute(
+                        """
+                        CREATE VIRTUAL TABLE IF NOT EXISTS sparse_chunks_fts USING fts5(
+                            filename,
+                            path_text,
+                            heading_text,
+                            content_text,
+                            content = '',
+                            contentless_delete = 1,
+                            tokenize = 'unicode61'
+                        )
+                        """
                     )
-                    """
-                )
+                except sqlite3.OperationalError as exc:
+                    if "contentless_delete" in str(exc) or "unrecognized" in str(exc).lower():
+                        raise RuntimeError(
+                            "FTS5 contentless_delete 需要 SQLite >= 3.43；"
+                            f"当前 SQLite {sqlite3.sqlite_version}"
+                        ) from exc
+                    raise
                 conn.commit()
+                self._assert_contentless_fts(conn)
+
+    @staticmethod
+    def _assert_contentless_fts(conn: sqlite3.Connection) -> None:
+        """拒绝旧的 content 存储型 FTS，避免新旧 schema 混写。"""
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE name = 'sparse_chunks_fts'"
+        ).fetchone()
+        schema_sql = (row[0] if row else "") or ""
+        if "contentless_delete" not in schema_sql.lower():
+            raise RuntimeError(
+                "检测到旧版 sparse FTS schema（content 存储型）。"
+                "请运行 ./venv/bin/python scripts/migrate_sparse_fts_contentless.py，"
+                "或 make index-full 重建稀疏索引。"
+            )
 
     def _get_connection(self) -> sqlite3.Connection:
         return sqlite3.connect(self._db_path, timeout=30.0, check_same_thread=False)
@@ -224,8 +249,6 @@ class SQLiteSparseIndexWriter:
                 self._tokenize_text(chunk.filepath[-180:]),
                 self._tokenize_text(" ".join(compacted_title_path)),
                 self._tokenize_text(chunk.sparse_text),
-                chunk.chunk_id,
-                chunk.file_id,
             ))
 
         return PreparedSparseRecords(
@@ -246,23 +269,59 @@ class SQLiteSparseIndexWriter:
             return
 
         cursor = conn.cursor()
-        insert_chunks_sql = """
-            REPLACE INTO sparse_chunks (
+        # ON CONFLICT DO UPDATE 保留已有 rowid，FTS 用同一个 rowid 关联；
+        # 不能用 REPLACE（会换 rowid，导致旧 FTS 行成为孤儿）。
+        upsert_chunks_sql = """
+            INSERT INTO sparse_chunks (
                 chunk_id, file_id, filepath, filename, source_type, filetype,
                 chunk_type, title_path, content, mtime, ctime, metadata_json
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(chunk_id) DO UPDATE SET
+                file_id = excluded.file_id,
+                filepath = excluded.filepath,
+                filename = excluded.filename,
+                source_type = excluded.source_type,
+                filetype = excluded.filetype,
+                chunk_type = excluded.chunk_type,
+                title_path = excluded.title_path,
+                content = excluded.content,
+                mtime = excluded.mtime,
+                ctime = excluded.ctime,
+                metadata_json = excluded.metadata_json
+            RETURNING rowid
         """
-        if not skip_fts_delete:
-            delete_fts_sql = "DELETE FROM sparse_chunks_fts WHERE chunk_id = ?"
-            cursor.executemany(delete_fts_sql, [(cid,) for cid in prepared.chunk_ids])
+        rowids: list[int] = []
+        for record in prepared.chunk_records:
+            row = cursor.execute(upsert_chunks_sql, record).fetchone()
+            if row is None:
+                raise RuntimeError(f"sparse upsert 未返回 rowid: {record[0]}")
+            rowids.append(int(row[0]))
 
+        # 同 rowid 的 FTS insert 不会清除旧词项；必须按 rowid 删除旧行。
+        # contentless_delete 下是 O(log N)，统一执行；skip_fts_delete 仅为兼容
+        # 旧调用保留，不再改变正确性。
+        cursor.executemany(
+            "DELETE FROM sparse_chunks_fts WHERE rowid = ?",
+            [(rowid,) for rowid in rowids],
+        )
+
+        if len(rowids) != len(prepared.fts_records):
+            raise RuntimeError(
+                "sparse 批量写入长度不一致: "
+                f"rowids={len(rowids)}, fts={len(prepared.fts_records)}"
+            )
         insert_fts_sql = """
             INSERT INTO sparse_chunks_fts (
-                filename, path_text, heading_text, content_text, chunk_id, file_id
-            ) VALUES (?, ?, ?, ?, ?, ?)
+                rowid, filename, path_text, heading_text, content_text
+            ) VALUES (?, ?, ?, ?, ?)
         """
-        cursor.executemany(insert_chunks_sql, prepared.chunk_records)
-        cursor.executemany(insert_fts_sql, prepared.fts_records)
+        cursor.executemany(
+            insert_fts_sql,
+            [
+                (rowid, *fts_record)
+                for rowid, fts_record in zip(rowids, prepared.fts_records)
+            ],
+        )
 
     def open_bulk_session(self, *, skip_fts_delete: bool = False) -> SparseBulkSession:
         return SparseBulkSession(
@@ -271,14 +330,29 @@ class SQLiteSparseIndexWriter:
             use_fast_pragma=True,
         )
 
-    def upsert_chunks(self, chunks: list[IndexedChunk]) -> None:
+    def upsert_chunks(
+        self,
+        chunks: list[IndexedChunk],
+        *,
+        skip_fts_delete: bool = False,
+    ) -> None:
+        """写入或更新稀疏索引块。
+
+        写入路径始终按 rowid 清理旧 FTS 行（contentless 下 O(log N)），保证同
+        rowid 重写不会残留旧词项；``skip_fts_delete`` 仅为兼容旧调用保留，不再
+        改变正确性。
+        """
         if not chunks:
             return
         prepared = self.prepare_batch(chunks)
         import contextlib
         with contextlib.closing(self._get_connection()) as conn:
             with conn:
-                self.write_prepared(conn, prepared, skip_fts_delete=False)
+                self.write_prepared(
+                    conn,
+                    prepared,
+                    skip_fts_delete=skip_fts_delete,
+                )
         logger.debug("成功 upsert %d 个稀疏索引块", len(chunks))
 
     def delete_file(self, file_id: str) -> None:
@@ -288,7 +362,12 @@ class SQLiteSparseIndexWriter:
         with contextlib.closing(self._get_connection()) as conn:
             with conn:
                 cursor = conn.cursor()
-                cursor.execute("DELETE FROM sparse_chunks_fts WHERE file_id = ?", (file_id,))
+                # 先按 file_id 找出 rowid，再按 rowid 删 FTS（contentless_delete 支持）。
+                cursor.execute(
+                    "DELETE FROM sparse_chunks_fts WHERE rowid IN "
+                    "(SELECT rowid FROM sparse_chunks WHERE file_id = ?)",
+                    (file_id,),
+                )
                 cursor.execute("DELETE FROM sparse_chunks WHERE file_id = ?", (file_id,))
             logger.debug("已删除 file_id='%s' 的所有稀疏索引", file_id)
 

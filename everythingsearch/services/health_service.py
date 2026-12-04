@@ -138,11 +138,21 @@ class HealthService:
         )
 
     def _get_vectordb_health(self) -> VectorDbHealth:
-        """读取新版检索管道 ChromaDB 向量库的文档数量。"""
+        """读取稠密索引的文档数量（flat 或 Chroma 后端）。"""
         try:
             from ..infra.settings import get_settings
 
             settings = get_settings()
+            if getattr(settings, "dense_backend", "chroma") == "flat":
+                health = getattr(self._search_service, "dense_health", None)
+                if health is None:
+                    return VectorDbHealth(
+                        status="error: search service has no dense_health()",
+                        document_count=0,
+                    )
+                status, document_count = health()
+                return VectorDbHealth(status=status, document_count=document_count)
+
             client = get_chroma_client(settings.persist_directory)
             collection = client.get_collection("local_files")
             return VectorDbHealth(status="ok", document_count=collection.count())

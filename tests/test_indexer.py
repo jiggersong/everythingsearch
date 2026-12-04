@@ -17,6 +17,7 @@ from everythingsearch.indexing.document_scan import (
     _load_cached_docs,
     _save_cached_docs,
     _prune_scan_cache,
+    _scan_cache_version,
     build_documents_for_path_cached,
     load_file_content,
     calculate_batch_size,
@@ -290,14 +291,80 @@ class TestScanCache:
         conn = sqlite3.connect(db_path)
         _init_scan_cache(conn)
         conn.execute(
-            "INSERT OR REPLACE INTO scan_cache (filepath, mtime, source_type, chunks_json) VALUES (?, ?, ?, ?)",
-            ("/tmp/a.txt", 100.0, "file", "{broken json"),
+            "INSERT OR REPLACE INTO scan_cache "
+            "(filepath, mtime, source_type, chunks_json, cache_version) "
+            "VALUES (?, ?, ?, ?, ?)",
+            ("/tmp/a.txt", 100.0, "file", "{broken json", _scan_cache_version()),
         )
         conn.commit()
 
         cached = _load_cached_docs(conn, "/tmp/a.txt", 100.0)
 
         assert cached is None
+        conn.close()
+
+    def test_load_cached_docs_returns_none_when_version_mismatch(self, tmp_path):
+        db_path = tmp_path / "scan_cache.db"
+        conn = sqlite3.connect(db_path)
+        _init_scan_cache(conn)
+        docs = [Document(page_content="hello", metadata={"source": "/tmp/a.txt"})]
+        _save_cached_docs(conn, "/tmp/a.txt", 100.0, "file", docs)
+        conn.execute(
+            "UPDATE scan_cache SET cache_version = 'stale-version' WHERE filepath = ?",
+            ("/tmp/a.txt",),
+        )
+        conn.commit()
+
+        assert _load_cached_docs(conn, "/tmp/a.txt", 100.0) is None
+        conn.close()
+
+    def test_save_cached_docs_compacts_title_path(self, tmp_path):
+        db_path = tmp_path / "scan_cache.db"
+        conn = sqlite3.connect(db_path)
+        _init_scan_cache(conn)
+        docs = [
+            Document(
+                page_content="hello",
+                metadata={
+                    "source": "/tmp/a.txt",
+                    "title_path": [f"heading-{i}" for i in range(50)],
+                },
+            )
+        ]
+        _save_cached_docs(conn, "/tmp/a.txt", 100.0, "file", docs)
+
+        cached = _load_cached_docs(conn, "/tmp/a.txt", 100.0)
+        assert cached is not None
+        assert len(cached[0].metadata["title_path"]) <= 3
+        conn.close()
+
+    def test_save_cached_docs_compresses_payload(self, tmp_path):
+        import json
+        import zlib
+
+        db_path = tmp_path / "scan_cache.db"
+        conn = sqlite3.connect(db_path)
+        _init_scan_cache(conn)
+        docs = [Document(page_content="hello", metadata={"source": "/tmp/a.txt"})]
+        _save_cached_docs(conn, "/tmp/a.txt", 100.0, "file", docs)
+
+        raw = conn.execute(
+            "SELECT chunks_json FROM scan_cache WHERE filepath = ?", ("/tmp/a.txt",)
+        ).fetchone()[0]
+        assert isinstance(raw, (bytes, bytearray))
+        decoded = json.loads(zlib.decompress(raw).decode("utf-8"))
+        assert decoded[0]["page_content"] == "hello"
+        conn.close()
+
+    def test_load_cached_docs_returns_none_when_size_mismatch(self, tmp_path):
+        db_path = tmp_path / "scan_cache.db"
+        conn = sqlite3.connect(db_path)
+        _init_scan_cache(conn)
+        docs = [Document(page_content="hello", metadata={"source": "/tmp/a.txt"})]
+        _save_cached_docs(conn, "/tmp/a.txt", 100.0, "file", docs, size=100)
+
+        assert _load_cached_docs(conn, "/tmp/a.txt", 100.0, 101) is None
+        assert _load_cached_docs(conn, "/tmp/a.txt", 100.0, 100) is not None
         conn.close()
 
     def test_build_documents_for_path_cached_uses_cache_without_rebuilding(self, tmp_path, monkeypatch):
