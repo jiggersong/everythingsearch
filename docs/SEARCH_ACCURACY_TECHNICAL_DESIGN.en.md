@@ -1,28 +1,28 @@
-# Accuracy-First Search Technical Design
+# Search Architecture and Accuracy Technical Design
 
 [English](SEARCH_ACCURACY_TECHNICAL_DESIGN.en.md) | [中文](SEARCH_ACCURACY_TECHNICAL_DESIGN.md)
 
 ## 1. Status
 
-This is the publishable technical design for the accuracy-first search rebuild in EverythingSearch. It describes the planned target architecture for the next implementation phase; the current stable version does not yet provide all capabilities described here.
+This document describes the current retrieval architecture, index structures, and accuracy trade-offs in EverythingSearch; it corresponds to the implemented main pipeline.
 
-Confirmed implementation decisions:
+Design constraints:
 
 1. Search may call a remote rerank API.
-2. Switching the default embedding model may require a full index rebuild.
-3. A separate SQLite FTS database file may be added.
-4. Code-file search is not a first-class scenario for the first implementation pass, so no dedicated code-structure chunking is required initially.
+2. The embedding model is replaceable; switching models requires an index rebuild.
+3. The sparse index uses a separate SQLite FTS5 database.
+4. Code-file search is not a first-class scenario; no dedicated code-structure chunking is used.
 
 ## 2. Goals
 
-The rebuild follows these priorities:
+The design follows these priorities:
 
 1. Accuracy first, especially Top1, Top3, and Top10 result quality.
 2. Performance second, but bounded with candidate limits, timeouts, and fallbacks.
-3. Old index format compatibility is not required.
+3. Index formats may evolve; upgrades are handled by migration scripts or a full rebuild.
 4. External models may change, but the main pipeline interfaces must remain stable.
 
-## 3. Target Query Pipeline
+## 3. Query Pipeline
 
 ```text
 SearchRequest
@@ -45,7 +45,7 @@ Responsibilities:
 - `FileAggregator`: Converts chunk-level relevance into file-level ranking.
 - `ResultPresenter`: Converts ranked files into the existing API / UI result shape.
 
-## 4. Target Indexing Pipeline
+## 4. Indexing Pipeline
 
 ```text
 FileScanner
@@ -54,29 +54,30 @@ FileScanner
   -> ChunkNormalizer
   -> SparseIndexWriter
   -> DenseIndexWriter
-  -> IndexManifestWriter
+  -> Checkpoint / Staging
 ```
 
 Indexing writes two indexes:
 
 - Sparse index: `data/sparse_index.db`, used for FTS5 / BM25 retrieval.
-- Dense index: vector database, with ChromaDB retained behind an adapter in the first phase.
+- Dense index: vectors live in `embedding_cache.db`; at service start, a NumPy flat exact matrix is built from `sparse_chunks` + `embedding_cache`. Chroma is an optional fallback backend only.
 
 ## 5. Technology Choices
 
 | Layer | Choice | Decision |
 | --- | --- | --- |
-| Sparse index | SQLite FTS5 | Default implementation |
-| Dense index | ChromaDB adapter | Retained in phase one, replaceable later |
-| Embedding | `text-embedding-v4` as candidate, `text-embedding-v2` as baseline | Final default decided by benchmark |
-| Fusion | RRF | Default |
-| Reranker | DashScope `qwen3-rerank` remote provider | Default accuracy-validation path |
-| File aggregation | Custom file aggregation scorer | Default |
+| Sparse index | SQLite FTS5 (contentless + rowid deletes) | Current implementation |
+| Dense index | NumPy flat exact cosine (matrix built at service start) | Current default; Chroma optional fallback |
+| Embedding | `text-embedding-v4` (1024-dim) | Current default; replaceable, rebuild needed when changed |
+| Fusion | RRF | Current implementation |
+| Reranker | DashScope `qwen3-rerank` remote provider | Current default |
+| File aggregation | Custom file aggregation scorer | Current implementation |
 | Evaluation | Top1 Accuracy, MRR@10, NDCG@10, Recall@10/50, P50/P95 Latency | Default metrics |
+| SQLite | 3.43+ | Required by FTS5 `contentless_delete` |
 
 ## 6. Module Layout
 
-Proposed new modules:
+Module layout:
 
 ```text
 everythingsearch/
@@ -84,16 +85,19 @@ everythingsearch/
 │   ├── models.py
 │   ├── query_planner.py
 │   ├── sparse_retriever.py
-│   ├── dense_retriever.py
+│   ├── flat_dense_index.py
+│   ├── flat_dense_retriever.py
+│   ├── dense_retriever.py          # Chroma optional fallback
 │   ├── fusion.py
-│   └── reranker.py
-├── ranking/
-│   └── file_aggregator.py
+│   ├── reranking.py
+│   └── aggregation.py
 ├── indexing/
-│   ├── chunking.py
+│   ├── document_scan.py
 │   ├── chunk_models.py
+│   ├── chunk_conversion.py
 │   ├── sparse_index_writer.py
-│   └── dense_index_writer.py
+│   ├── dense_index_writer.py
+│   └── pipeline_indexer.py
 └── evaluation/
     ├── metrics.py
     ├── benchmark_runner.py
@@ -113,7 +117,7 @@ class IndexedChunk:
     filename: str
     source_type: str
     filetype: str
-    chunk_type: Literal["filename", "heading", "content", "table", "slide"]
+    chunk_type: Literal["filename", "heading", "content", "table", "slide", "code"]
     title_path: tuple[str, ...]
     content: str
     embedding_text: str
@@ -133,7 +137,7 @@ class QueryPlan:
     normalized_query: str
     sparse_query: str
     dense_query: str
-    query_type: Literal["exact", "semantic", "hybrid", "filename"]
+    query_type: Literal["exact", "semantic", "hybrid", "filename", "code"]
     exactness_level: Literal["low", "medium", "high"]
     source_filter: str | None
     date_field: Literal["mtime", "ctime"]
@@ -143,6 +147,8 @@ class QueryPlan:
     dense_top_k: int
     fusion_top_k: int
     rerank_top_k: int
+    path_filter: str | None = None
+    filename_only: bool = False
 ```
 
 ### 7.3 `SearchCandidate`
@@ -164,12 +170,14 @@ class SearchCandidate:
     sparse_score: float | None
     dense_score: float | None
     fusion_score: float
+    rerank_rank: int | None
+    rerank_score: float | None
     metadata: Mapping[str, str | int | float | bool]
 ```
 
 ## 8. Sparse Retrieval Design
 
-New database:
+Database:
 
 ```text
 data/sparse_index.db
@@ -200,11 +208,13 @@ CREATE VIRTUAL TABLE sparse_chunks_fts USING fts5(
     path_text,
     heading_text,
     content_text,
-    chunk_id UNINDEXED,
-    file_id UNINDEXED,
+    content = '',
+    contentless_delete = 1,
     tokenize = 'unicode61'
 );
 ```
+
+FTS rows are joined to `sparse_chunks` by `rowid`: tokenized text is not stored twice, and deletes use rowid.
 
 Default BM25 field weights:
 
@@ -222,11 +232,16 @@ content_text: 1.0
 - **Skip punctuation-only tokens**: `unicode61` does not index `.`, `-`, etc. For `report.pdf`, jieba may emit `report`, `.`, `pdf`; requiring `"."` used to yield zero hits. Tokens with no searchable character (`[a-zA-Z0-9` + CJK]) are dropped.
 - When `filename_only=true`, the query is wrapped as `{filename} : …` to search the filename field only.
 
-If benchmark results show that `unicode61` is insufficient for Chinese short terms, people names, or filename fragments, add a trigram auxiliary index.
+If benchmark results show that `unicode61` is insufficient for Chinese short terms, people names, or filename fragments, evaluate a trigram auxiliary index.
 
 ## 9. Dense Retrieval Design
 
-The first phase keeps ChromaDB, but only behind an interface:
+Dense retrieval uses a NumPy flat exact index by default, still behind a single interface:
+
+- Vectors live only in `embedding_cache.db`;
+- At service start, live chunks are joined from `sparse_chunks`, vectors are loaded, and a normalized matrix is built;
+- Queries use matmul + argpartition; source/date/path filters use boolean masks;
+- Chroma is an optional fallback (`DENSE_BACKEND="chroma"`) implementing the same interface.
 
 ```python
 class DenseRetriever(Protocol):
@@ -245,15 +260,15 @@ class EmbeddingProvider(Protocol):
         """Generate a query vector."""
 ```
 
-Default candidate configuration:
+Default configuration:
 
 ```python
 EMBEDDING_MODEL = "text-embedding-v4"
-EMBEDDING_DIMENSION = 1024
-EMBEDDING_TEXT_MAX_CHARS = 1600
+EMBEDDING_DIMENSIONS = 1024
+EMBED_MAX_CHARS = 600
 ```
 
-The final default model must be decided by benchmark results.
+The model is configurable; switching models requires an index rebuild.
 
 ### 9.1 DashScope Embedding API rate limits and retries (Mainland China)
 
@@ -310,13 +325,13 @@ class Reranker(Protocol):
 Default configuration:
 
 ```python
-RERANK_ENABLED = True
-RERANK_PROVIDER = "dashscope"
 RERANK_MODEL = "qwen3-rerank"
-RERANK_TOP_K = 50
-RERANK_TIMEOUT_SEC = 8
-RERANK_MAX_CANDIDATES = 60
+RERANK_TOP_N = 50
+RERANK_MAX_DOC_CHARS = 2000
+SEARCH_TIMEOUT_SECONDS = 30
 ```
+
+Reranking shares the end-to-end timeout budget with recall; on timeout or error it falls back to RRF order.
 
 Fallback rules:
 
@@ -327,7 +342,7 @@ Fallback rules:
 
 ## 11. File-Level Aggregation
 
-File-level ranking replaces the current “keep only the best chunk per file” strategy.
+File-level ranking aggregates over candidate chunks.
 
 ```python
 class FileAggregator(Protocol):
@@ -353,34 +368,31 @@ file_score =
   - large_file_penalty
 ```
 
-**Grouping key**: Chunks are merged by **physical `filepath`** before scoring (`file_id` is used only when `filepath` is empty). Legacy Chroma rows without a stable `file_id` could split one file across multiple IDs; grouping by `file_id` alone caused duplicate CLI/Web entries and skewed ranking. Path is the most stable join key across sparse and dense indexes.
+**Grouping key**: Chunks are merged by **physical `filepath`** before scoring (`file_id` is used only when `filepath` is empty). Path is the most stable join key across sparse and dense indexes and avoids duplicate file entries caused by chunk metadata differences.
 
-All weights should be exposed as configuration first, then tuned by benchmark results.
+All weights are configurable and tuned with benchmark results.
 
 ## 12. Chunking Strategy
 
-The first pass optimizes around document structure but does not add code AST parsing:
+Lightweight chunking around document structure; no code AST parsing:
 
-- Markdown: split by heading hierarchy.
-- PDF: split by page and paragraph; short title-like lines enter the title path.
-- Word: detect headings through paragraph styles; tables become dedicated table chunks.
-- PPT: one slide chunk per slide; slide title enters the title path.
-- Excel: create table chunks by sheet, header, and row windows.
+- Markdown: split by heading hierarchy; headings enter `title_path`.
+- PDF / Word / Excel / PPT: extract text, then split recursively by characters; short PDF title-like lines enter `title_path`.
 - Code: treat as plain text; not a first-class scenario.
 
-Initial recommended sizes:
+Current parameters:
 
 ```text
-content_chunk_target_chars = 900
-content_chunk_max_chars = 1400
-content_chunk_overlap_chars = 120
-rerank_text_max_chars = 1200
-embedding_text_max_chars = 1600
+CHUNK_SIZE = 500
+CHUNK_OVERLAP = 80
+MAX_CONTENT_LENGTH = 20000
+EMBED_MAX_CHARS = 600
+RERANK_MAX_DOC_CHARS = 2000
 ```
 
 ## 13. Benchmark
 
-New evaluation dataset:
+Evaluation dataset:
 
 ```text
 everythingsearch/evaluation/datasets/search_eval.jsonl
@@ -411,30 +423,13 @@ Required metrics:
 - `P95LatencyMs`
 - `RerankFallbackRate`
 
-Experiment groups:
+Current comparison: `flat` (default) vs `chroma` (optional fallback).
 
-```text
-baseline_current
-sparse_fts_only
-dense_only_v2
-dense_only_v4
-sparse_dense_rrf
-sparse_dense_rrf_rerank
-sparse_dense_rrf_rerank_file_agg
-```
+## 14. Extension Points
 
-## 14. Implementation Order
-
-1. Add evaluation benchmark without changing online search.
-2. Add FTS5 sparse index and sparse retriever.
-3. Add QueryPlan and retrieval models.
-4. Add dense retriever adapter.
-5. Add RRF fusion.
-6. Add DashScope reranker provider.
-7. Add file aggregator.
-8. Rebuild structural chunking.
-9. Tune weights and default models with benchmark results.
-10. Switch the new pipeline into the default search path.
+- **Add a dense backend**: implement the `DenseRetriever` interface and switch with `DENSE_BACKEND`.
+- **Tune tokenization**: change index and query sides together; validate with benchmark Recall@10/50, Top1/Top3, and MRR. Do not change tokenization merely to save space.
+- **Tune parsing/chunking**: keep the `IndexedChunk` contract unchanged.
 
 ## 15. References
 

@@ -14,8 +14,17 @@
 | 磁盘空间 | 至少 500MB |
 | 网络 | 安装和索引构建需要联网；浏览器智能搜索与智能解读也需要访问 DashScope；若向量已存在，仅使用 `GET /api/search` 时可不再发起外网请求 |
 | Python | 3.10 或 3.11 |
+| SQLite | 3.43 或更新（Python 自带 `sqlite3`；FTS5 `contentless_delete` 需要） |
 | 外部账号 | DashScope API Key |
 | 可选软件 | MWeb，仅在需要索引 MWeb 来源时使用 |
+
+> **SQLite 版本自查**：`install.sh` 会在安装前强制检查 SQLite ≥ 3.43，不满足会直接退出。手动安装可先运行：
+>
+> ```bash
+> python3 -c "import sqlite3; print(sqlite3.sqlite_version)"
+> ```
+>
+> 低于 3.43 时，稀疏索引的 FTS5 `contentless_delete` 会明确报错（不会静默降级）。升级 Python（推荐 Homebrew `python@3.11`）通常即可获得较新的 SQLite。
 
 ## 一、获取 API Key
 
@@ -33,7 +42,7 @@ cd /path/to/EverythingSearch
 
 安装脚本可以：
 
-1. 检查或安装 Homebrew 与 Python。
+1. 检查或安装 Homebrew 与 Python（并校验 SQLite ≥ 3.43）。
 2. 创建虚拟环境并安装依赖。
 3. 交互式配置 API Key、索引目录和可选的 MWeb 选项。
 4. 可选安装 launchd 常驻服务。
@@ -79,7 +88,7 @@ TARGET_DIR = "/Users/你的用户名/Documents/你的文件夹"
 
 - 运行时以 `config.py` 为准；未配置项使用代码内安全默认值
 - `MY_API_KEY`、`TARGET_DIR` 不再提供可运行的占位默认值
-- 若未显式配置 `PERSIST_DIRECTORY`、`INDEX_STATE_DB`、`SCAN_CACHE_PATH`、`EMBEDDING_CACHE_PATH`，它们默认落在仓库 `data/` 目录下
+- 若未显式配置 `INDEX_STATE_DB`、`SCAN_CACHE_PATH`、`EMBEDDING_CACHE_PATH`，它们默认落在仓库 `data/` 目录下；`PERSIST_DIRECTORY` 仅在 `DENSE_BACKEND="chroma"` 时使用
 
 ### 3.3 构建首次索引
 
@@ -134,7 +143,9 @@ sudo nano /etc/hosts
 | `MWEB_LIBRARY_PATH` | macOS 默认路径 | 仅在 MWeb 安装位置非标准时覆盖 |
 | `MWEB_DIR` | `data/mweb_export` | MWeb 导出落地区 |
 | `SPARSE_TOP_K` | `120` | SQLite FTS5 稀疏检索候选数量 |
-| `DENSE_TOP_K` | `120` | 向量库稠密检索候选数量 |
+| `DENSE_BACKEND` | `flat` | 稠密后端：`flat`（NumPy 精确索引，默认）或 `chroma`（可选回退） |
+| `EMBED_VECTOR_STORAGE_FORMAT` | `blob_float16` | 向量缓存格式：`blob_float16`（默认，约省一半磁盘）或 `blob_float32` |
+| `DENSE_TOP_K` | `120` | 稠密检索候选数量 |
 | `FUSION_TOP_K` | `200` | RRF 融合排序后的候选数量 |
 | `RERANK_MODEL` | `qwen3-rerank` | 精排模型（依赖 DashScope，如 `qwen3-rerank`、`gte-rerank`） |
 | `CHUNK_SIZE` | `500` | 索引切分块大小 |
@@ -240,13 +251,13 @@ make stop
 
 增量索引完成后会**自动重启**搜索服务以加载新数据（若 launchd 未托管且无法自动拉起，按日志提示手动 `./scripts/run_app.sh start`）。
 
-增量索引会先显示新增、修改、删除数量以及预计成本；若当前向量 collection 缺失，会明确提示并切换到全量重建。
+增量索引会先显示新增、修改、删除数量以及预计成本。Chroma 回退模式下若当前向量 collection 缺失，会明确提示并切换到全量重建；flat 模式无此检查。
 
 ### 全量重建
 
 `make index-full`（或 `incremental --full`）用于**从零重建索引**，与当前 `config.py` 及磁盘内容对齐。
 
-> **v2.5.0 起的目标行为**（文档已更新，代码落地前当前进程仍为 v2.4.0 实现）：默认执行**真·全量**——除重建 sparse / chroma / index_state 外，还会**删除** `embedding_cache.db` 与 `scan_cache.db`，避免旧缓存与新版配置不一致导致检索异常。耗时与 Embedding Token 可能高于保留缓存，但结果最可靠。
+> **默认全量重建**：默认执行**真·全量**——重建 sparse 索引与向量数据，并**删除** `embedding_cache.db` 与 `scan_cache.db`，避免缓存与当前配置不一致导致检索异常。耗时与 Embedding Token 可能高于保留缓存，但结果最可靠。
 
 **推荐流程（普通用户）**
 
@@ -306,8 +317,6 @@ caffeinate -i ./venv/bin/python -m everythingsearch.incremental --full --keep-em
      ```
      两条查询均为 0 行 → 该文件从未被当前实例索引，需把文件放回 `TARGET_DIR` 后执行 `make index` 或增量索引。
   4. **后缀与过滤条件**：确认扩展名在支持列表内；Web 若勾选了路径过滤、日期范围或「仅文件名」，会缩小命中范围。
-  5. **完整文件名带扩展名仍搜不到（v2.3.4 及更早）**：旧版会把 `.` 当作 FTS 必命中 token，输入 `报告.pdf` 这类完整文件名可能 0 结果；升级到 v2.3.5+ 或改用不含扩展名的关键词搜索。
-  6. **同一文件在结果里出现两次（v2.3.4 及更早）**：多见于自 v1.x 升级、Chroma 中 `file_id` 不稳定的旧数据；v2.3.5+ 已按物理路径去重，全量重建索引可彻底对齐 `file_id`。
 - **安装时报 `error: externally-managed-environment`**：请使用项目虚拟环境中的 pip，而不是系统 pip。
 - **launchd 启动持续失败**：先看 `~/Library/Logs/EverythingSearch/app_launcher_*.log` 里的 `FATAL[..]` 行——`78` 是位置/解释器/配置问题（例如仓库仍放在 iCloud 的 `~/Documents` 下），`75` 是关键文件不可读或 `data/` 有 dataless 文件（`brctl download` 或迁出同步目录），`74` 是磁盘余量不足 2GB。修好后执行 `./scripts/install_launchd_wrappers.sh` 或 `./scripts/run_app.sh restart`。
 - **这台机器没有 DashScope Key**：索引无法生成向量，浏览器智能搜索会关闭；首页会退回到仅调用 `GET /api/search` 的模式。
@@ -324,7 +333,7 @@ caffeinate -i ./venv/bin/python -m everythingsearch.incremental --full --keep-em
 | `etc/config.example.py` | 配置模板 |
 | `everythingsearch/app.py` | Flask 入口与路由注册 |
 | `everythingsearch/retrieval/` | ★ 核心多路检索管道（query_planner / sparse / dense / fusion / reranking / aggregation） |
-| `everythingsearch/indexing/` | 双写索引组件（FTS5 稀疏 + ChromaDB 稠密） |
+| `everythingsearch/indexing/` | 索引组件（FTS5 稀疏 + NumPy flat 稠密；Chroma 为可选回退） |
 | `everythingsearch/services/` | 服务层 |
 | `everythingsearch/request_validation.py` | 请求解析与输入校验 |
 | `everythingsearch/infra/` | 设置、限流、日志相关基础设施 |
@@ -345,9 +354,21 @@ caffeinate -i ./venv/bin/python -m everythingsearch.incremental --full --keep-em
 git pull
 ./venv/bin/pip install -r requirements/base.txt
 ./scripts/install_launchd_wrappers.sh   # 脚本或 plist 有变更时
-make index-full                         # 索引 schema 变更或检索异常时
+make index-full                         # 索引格式变更或检索异常时
+# 现有索引迁移（可选，避免全量重解析）：
+# ./venv/bin/python scripts/migrate_sparse_fts_contentless.py --apply
+#
+# 向量缓存转 float16（可选；不转就保持 config 的 blob_float32）：
+# 先停服务，再运行
+# ./venv/bin/python scripts/migrate_embedding_cache_float16.py --apply
+# 然后把 config.py 的 EMBED_VECTOR_STORAGE_FORMAT 改为 blob_float16。
+#
+# 定期维护（会短暂暂停搜索服务）：
+# make index-gc ARGS="--apply"
 ./scripts/run_app.sh restart
 ```
+
+`index-gc` 会清掉不可达的 document 向量，也会清掉 query 向量缓存；下一次语义查询会重新 embed（单条查询成本很小）。
 
 更新前请备份 `config.py`。合并代码不会自动迁移自定义配置项；若 `requirements/base.txt` 或索引管线有 breaking change，以 `docs/CHANGELOG.md` 为准。
 

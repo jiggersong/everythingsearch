@@ -8,7 +8,7 @@ EverythingSearch 是一个运行在 macOS 上的**本地文件语义搜索引擎
 
 ### 核心能力
 
-- **多路召回与混合检索 (Hybrid Retrieval)**：集成 SQLite FTS5 稀疏检索与 ChromaDB 稠密向量检索，利用 RRF（倒数排名融合）算法对文件名、标题、正文切块的召回结果进行无监督融合。
+- **多路召回与混合检索 (Hybrid Retrieval)**：集成 SQLite FTS5 稀疏检索与 NumPy flat 稠密向量检索（Chroma 可选回退），利用 RRF（倒数排名融合）算法对文件名、标题、正文切块的召回结果进行无监督融合。
 - **意图识别与 Query 规划 (Query Planning)**：支持自然语言大模型意图识别，动态解析时间范围、路径过滤与精确匹配等约束条件，生成结构化查询计划。
 - **两阶段重排架构 (Two-stage Reranking)**：利用远端 Rerank 模型对初步融合结果进行深度语义重排，并结合基于文件粒度的聚合算分（File Aggregator）大幅提升排序准确率。
 - **增量构建与多级缓存 (Incremental & Caching)**：提供基于修改时间的增量文件扫描，配合 Embedding 的 SQLite 持久化缓存以及查询级内存缓存，极大降低 API 调用开销并提升响应速度。
@@ -44,7 +44,7 @@ EverythingSearch 是一个运行在 macOS 上的**本地文件语义搜索引擎
 │  query_planner  ──→  意图解析、Query 结构化规划        │
 │       │                                                │
 │       ├──→  sparse_retriever (SQLite FTS5 稀疏召回)    │
-│       └──→  dense_retriever  (ChromaDB 稠密召回)       │
+│       └──→  dense_retriever  (NumPy flat 精确召回)      │
 │                    │                                   │
 │                    ▼                                   │
 │            fusion (RRF 倒数排名融合)                    │
@@ -58,7 +58,7 @@ EverythingSearch 是一个运行在 macOS 上的**本地文件语义搜索引擎
                         │
 ┌───────────────────────▼──────────────────────────────┐
 │   双存储引擎                                          │
-│   ChromaDB (稠密向量)  +  SQLite FTS5 (稀疏全文索引)   │
+│   NumPy flat (稠密向量) + SQLite FTS5 (稀疏全文索引)    │
 └───────────────────────┬──────────────────────────────┘
                         │
 ┌───────────────────────▼──────────────────────────────┐
@@ -80,8 +80,8 @@ EverythingSearch 是一个运行在 macOS 上的**本地文件语义搜索引擎
 | 开发语言   | Python 3.11                                  | 推荐 3.11（或 3.10）；请使用虚拟环境安装依赖 |
 | 编排框架   | LangChain                                    | 文档加载、切分和向量化流程编排             |
 | 向量模型   | Aliyun DashScope text-embedding-v4（1024 维） | 配置模板默认；检索与索引须同一模型/维度 |
-| 向量数据库  | ChromaDB                                     | 本地文件型数据库，无需 Docker          |
-| 稀疏索引   | SQLite FTS5                                  | 全文检索，支持 BM25 加权排序           |
+| 稠密索引   | NumPy flat（精确余弦）                       | 服务启动时从 embedding_cache 构建内存矩阵；Chroma 可选回退 |
+| 稀疏索引   | SQLite FTS5（SQLite ≥ 3.43）                 | contentless 全文检索，支持 BM25 加权排序 |
 | Web 框架 | Flask + Gunicorn                             | 开发/生产 HTTP 服务               |
 | 文件解析   | pypdf / python-docx / openpyxl / python-pptx | PDF、Word、Excel、PPT 内容提取     |
 | 前端     | 单文件 HTML + CSS + JS                          | 无需 Node.js 构建               |
@@ -142,9 +142,8 @@ EverythingSearch/
 │       └── icon.png
 ├── skills/                   # Agent Skill（支持 Cursor/Claude 等接入本地 API）
 ├── data/                     # 本地数据与缓存（默认路径，勿提交）
-│   ├── chroma_db/            # ChromaDB 向量库
 │   ├── sparse_index.db       # FTS5 稀疏索引数据库
-│   ├── embedding_cache.db
+│   ├── embedding_cache.db    # 向量缓存（稠密索引数据源）
 │   ├── rebuild_checkpoint.db   # 全量重建阶段 checkpoint（可选）
 │   ├── rebuild_staging.db      # 全量重建 staging（可选）
 │   ├── scan_cache.db
@@ -229,7 +228,7 @@ python -m everythingsearch search "<查询词>" --json
 | `EMBEDDING_DIMENSIONS`         | `1024`                                        | v4 向量维度                                     |
 | `EMBEDDING_DOCUMENT_TEXT_TYPE` | `document`                                    | 索引侧 text_type（DashScope v4）                 |
 | `EMBEDDING_QUERY_TEXT_TYPE`    | `query`                                       | 查询侧 text_type                                |
-| `EMBED_VECTOR_STORAGE_FORMAT`  | `blob_float32`                                | 缓存向量存储格式（当前仅支持 float32）                  |
+| `EMBED_VECTOR_STORAGE_FORMAT`  | `blob_float16`                                | 缓存向量格式：`blob_float16`（默认）/ `blob_float32`    |
 | `EMBED_RATE_RPS_LIMIT`         | `28`                                          | Embedding API 每秒请求上限（官方 30，略留余量）           |
 | `EMBED_RATE_TPM_LIMIT`         | `1100000`                                     | Embedding API 每分钟输入 Token 上限（官方 1,200,000）   |
 | `EMBED_MAX_INFLIGHT`           | `6`                                           | 并发 in-flight 请求上限                            |
@@ -257,6 +256,7 @@ python -m everythingsearch search "<查询词>" --json
 | `SPARSE_PATH_WEIGHT`           | `3.0`                                         | 稀疏检索路径 BM25 权重                             |
 | `SPARSE_HEADING_WEIGHT`        | `4.0`                                         | 稀疏检索标题 BM25 权重                             |
 | `SPARSE_CONTENT_WEIGHT`        | `1.0`                                         | 稀疏检索正文 BM25 权重                             |
+| `DENSE_BACKEND`                | `flat`                                        | 稠密后端：`flat`（本地精确索引）/ `chroma`（可选回退） |
 | `DENSE_TOP_K`                  | `120`                                         | 向量稠密检索候选数量                                |
 | `FUSION_TOP_K`                 | `200`                                         | RRF 融合排序后的候选数量                             |
 | `RRF_K`                        | `60`                                          | RRF 融合算法平滑常数                               |
@@ -271,10 +271,10 @@ python -m everythingsearch search "<查询词>" --json
 | `AGG_EXACT_BONUS`              | `0.10`                                        | 文件聚合：精确匹配额外加分                             |
 | `AGG_MULTI_HIT_BONUS`          | `0.05`                                        | 文件聚合：多 chunk 命中额外加分                        |
 | `AGG_LARGE_FILE_PENALTY`       | `0.05`                                        | 文件聚合：超大文件扣分系数                             |
-| `INDEXER_BATCH_SIZE`           | `50`                                          | Dense 全量 Chroma upsert 外层批大小（实际上限 50）           |
-| `SPARSE_INDEX_BATCH_SIZE`      | `5000`                                        | Sparse 写入批大小（**v2.5.0 代码**；与 Dense 解耦）         |
+| `INDEXER_BATCH_SIZE`           | `50`                                          | Dense 全量 embedding/写入外层批大小（上限 50）              |
+| `SPARSE_INDEX_BATCH_SIZE`      | `5000`                                        | Sparse 写入批大小（与 Dense 解耦）                         |
 | `SPARSE_CHECKPOINT_INTERVAL`   | `5000`                                        | Sparse/Dense 进度 checkpoint 落盘间隔（chunk 数）           |
-| `SPARSE_TOKENIZE_WORKERS`      | `0`                                           | 并行 jieba worker 数；0 表示自动（**v2.5.0 代码**）        |
+| `SPARSE_TOKENIZE_WORKERS`      | `0`                                           | 并行 jieba worker 数；0 表示自动                          |
 | `EMBED_MAX_CHARS`              | `600`                                         | 单条 Embedding 文本截断字符数                        |
 | `TRUST_PROXY`                  | `False`                                       | 是否信任反向代理传入的 `X-Forwarded-For`（限流取真实 IP）   |
 | `NL_INTENT_MODEL`              | `qwen3.7-flash`                               | 自然语言意图识别模型（需支持 JSON Mode；调用侧 `enable_thinking=False`） |
@@ -291,8 +291,8 @@ python -m everythingsearch search "<查询词>" --json
 
 - 在 `config.py` 填写 `MY_API_KEY`；勿将真实 Key 提交到仓库或打包分发
 - 配置模板不再提供可运行的伪默认值；留空表示“未配置”，不是异常
-- 若 Key 未配置：**增量/全量索引无法生成向量**（嵌入依赖 DashScope）。**Web 首页搜索**会退化为仅请求 `GET /api/search`，不调用意图识别与智能解读；若此时向量库亦不可用，搜索仍可能报错，需先完成索引并保证 Key 有效。
-- 已移除历史上的 `NL_SEARCH_ENABLED` 开关：只要配置了 Key，Web 侧默认走智能检索流程（意图 + 混合检索 + 可选解读）。详见 `docs/NL_SEARCH_AND_WEB_UI.md`。
+- 若 Key 未配置：**增量/全量索引无法生成向量**（嵌入依赖 DashScope）。**Web 首页搜索**会退化为仅请求 `GET /api/search`，不调用意图识别与智能解读；若此时本地向量索引亦不可用（未完成索引或向量缺失），搜索仍可能报错，需先完成索引并保证 Key 有效。
+- 只要配置了 Key，Web 侧默认走智能检索流程（意图 + 混合检索 + 可选解读）。详见 `docs/NL_SEARCH_AND_WEB_UI.md`。
 
 ### 4.2 document_scan.py — 文件扫描与 Document 构建
 
@@ -322,7 +322,7 @@ python -m everythingsearch search "<查询词>" --json
 SearchRequest
   -> QueryPlanner
   -> SparseRetriever (SQLite FTS5)
-  -> DenseRetriever (Embedding / Chroma 适配层)
+  -> DenseRetriever (Embedding / flat 精确索引)
   -> CandidateFusion (RRF)
   -> Reranker (DashScope qwen3-rerank Provider)
   -> FileAggregator
@@ -335,19 +335,19 @@ SearchRequest
 **核心环节拆解**：
 
 1. **Query Planner**：根据前端请求（包含可选的 `path_filter`, `date_field` 等）生成结构化的 `QueryPlan`。如果请求指定了 `exact_focus`，将直接退化为专注关键词的混合模式。稀疏查询会把 jieba 分词结果转为 FTS5 子句，并**跳过纯标点 token**（避免 `报告.pdf` 类完整文件名因必命中 `.` 而 0 结果）。
-2. **Sparse Retriever (稀疏检索)**：利用新建的 `data/sparse_index.db` (SQLite FTS5) 进行快速的倒排索引查询，字段权重分配由 `SPARSE_FILENAME_WEIGHT`、`SPARSE_PATH_WEIGHT` 等配置项决定。
-3. **Dense Retriever (稠密检索)**：在 ChromaDB 中做向量近邻检索（仅存最小 metadata）；命中后通过 `chunk_store` 从 `sparse_index.db` 回填正文与 `title_path`。
+2. **Sparse Retriever (稀疏检索)**：利用 `data/sparse_index.db` (SQLite FTS5) 进行倒排索引查询，字段权重分配由 `SPARSE_FILENAME_WEIGHT`、`SPARSE_PATH_WEIGHT` 等配置项决定。
+3. **Dense Retriever (稠密检索)**：在本地 flat 矩阵中做精确余弦检索；命中后通过 `chunk_store` 从 `sparse_index.db` 回填正文与 `title_path`。
 4. **Candidate Fusion (RRF)**：通过 Reciprocal Rank Fusion 对稀疏和稠密的返回结果进行无监督融合。
 5. **Reranker (二阶段精排)**：若配置了 `RERANK_MODEL`（如 DashScope 的 qwen3-rerank），将 RRF 产生的 Top N 候选发送给重排模型做深度语义打分。当重排模型超时或降级时，默认回退使用 RRF 分数。
-6. **File Aggregator**：替代以往「单文件取最高分 chunk」的粗暴做法，基于所有候选 chunk 按 `file_id` 重新累加打分，提供更准确的排序。
+6. **File Aggregator**：基于所有候选 chunk 按 `file_id` 重新累加打分，提供更准确的文件级排序。
 
 ### 4.4 embedding_cache.py — 向量缓存与限速
 
 `CachedEmbeddings` 继承自 `DashScopeEmbeddings`，在调用 API 前先查 SQLite 缓存：
 
 - 缓存 Key：包含 `model`、`dimensions`、`text_type`、`EMBED_VECTOR_STORAGE_FORMAT` 与文本哈希，避免 v2/v4 或维度混用
-- 缓存 Value：按 `blob_float32` 存储向量 BLOB；写入时带 `created_at`（Unix 时间戳）
-- 连接使用 **WAL**、**连接池**；旧表结构会在初始化时迁移
+- 缓存 Value：按 `EMBED_VECTOR_STORAGE_FORMAT` 存储（默认 `blob_float16`，兼容 `blob_float32`）；写入时带 `created_at`（Unix 时间戳）
+- 连接使用 **WAL**、**连接池**；表结构变更会在初始化时自动迁移
 - 调用 DashScope 前经 `embed_rate_limiter` 做 **RPS + TPM** 双桶限速，并按 SDK 批次粒度（v4 单批 10 条）占用配额
 - 远端调用经 `dashscope_embed_client` 直连 SDK（不再使用 langchain `embed_with_retry`，避免非 200 响应被 `HTTPError` 包装时触发 `KeyError: 'request'` 而掩盖 429/5xx）
 - **官方限速（中国内地，`text-embedding-v1`～`v4` 共用）**：RPS **30**、TPM **1,200,000**（仅输入 Token）；详见 [阿里云限流文档](https://help.aliyun.com/zh/model-studio/rate-limit) 与 `SEARCH_ACCURACY_TECHNICAL_DESIGN.md` §9.1
@@ -358,23 +358,25 @@ SearchRequest
 
 ### 4.4.1 pipeline_indexer.py — 稀疏/稠密写入管道
 
-全量（`--full`）与增量在写入阶段统一走 `build_pipeline_index()`（**v2.5.0** 起由 `FullRebuildOrchestrator` 编排，对外仍是一条 `--full` 命令）：
+全量（`--full`）与增量在写入阶段统一走 `build_pipeline_index()`（对外仍是一条 `--full` 命令）：
 
 1. `chunk_conversion.docs_to_indexed_chunks()` 将 `Document` 转为带 `title_path` 的索引块（全量/增量共用）
-2. **Sparse**：正文与 `title_path` 写入 `sparse_index.db`；**v2.5.0** 起采用并行 jieba + 单连接 bulk 写入（`SPARSE_INDEX_BATCH_SIZE`，默认 5000）
-3. **Sparse optimize**：FTS5 `optimize` **默认在全量 Sparse 写入结束后执行**；高阶可选 `--skip-sparse-optimize`（后续 CLI）
-4. **Dense**：向量写入 Chroma（最小 metadata）；外层批大小 `min(INDEXER_BATCH_SIZE, 50)`
+2. **Sparse**：正文与 `title_path` 写入 `sparse_index.db`；采用并行 jieba + 单连接 bulk 写入（`SPARSE_INDEX_BATCH_SIZE`，默认 5000）
+3. **Sparse optimize**：FTS5 `optimize` **默认在全量 Sparse 写入结束后执行**；高阶可选 `--skip-sparse-optimize`
+4. **Dense**：向量写入 `embedding_cache.db`（flat 启动时构建矩阵；chroma 回退时同时写入 Chroma）；外层批大小 `min(INDEXER_BATCH_SIZE, 50)`
 5. **Checkpoint / staging**：进程内断点续跑；对用户不暴露多步 CLI
 
-**全量重建数据语义（v2.5.0 目标，见 [INSTALL.md](INSTALL.md)）**
+**全量重建数据语义（见 [INSTALL.md](INSTALL.md)）**
 
-| 模式 | 删除 embedding cache | 删除 scan cache | 删除 sparse/chroma |
+| 模式 | 删除 embedding cache | 删除 scan cache | 删除 sparse/向量数据 |
 |------|---------------------|-----------------|-------------------|
 | 默认 `--full` | 是 | 是 | 是 |
 | `--keep-embedding-cache` | 否 | 是 | 是 |
 | `--keep-scan-cache` | 是 | 否 | 是 |
 | `--keep-caches` | 否 | 否 | 是 |
 | `--resume` | **否（强制）** | **否（强制）** | 否（保留进度） |
+
+`DENSE_BACKEND="chroma"` 时，全量重建还会清理 `data/chroma_db`；flat 后端不创建该目录。
 
 失败时 `build_pipeline_index()` 返回 `False`，`incremental` 以退出码 1 终止。
 
@@ -384,24 +386,24 @@ SearchRequest
 
 - 锁文件默认 `data/index_run.lock`（`INDEX_RUN_LOCK_PATH`），基于 `flock` 跨进程互斥
 - **增量**：若已有索引任务（定时 launchd 或手动全量），本次增量打日志并 **exit 0 跳过**（适合定时任务不堆叠）
-- **全量**：若已有任务，**exit 1** 拒绝启动，避免并发写 sparse/chroma
+- **全量**：若已有任务，**exit 1** 拒绝启动，避免并发写 sparse/向量数据
 
 **搜索服务**（`everythingsearch/infra/app_service_control.py`）：
 
 - **全量重建**：进入 `build_pipeline_index` 前自动停止本机搜索服务（识别端口 + 进程名含 `everythingsearch`；有 launchd plist 时 bootout/bootstrap），结束后自动恢复
-- **增量索引**：写入完成后调用 `restart_search_service` 加载新 sparse/chroma
+- **增量索引**：写入完成后调用 `restart_search_service` 加载新 sparse/向量数据
 - 若服务未通过 launchd 管理且无法自动拉起，会提示手动 `./scripts/run_app.sh start`
 
 > 全量/增量现已自动处理搜索服务停启；手动 `make stop` 仍可选，用于避免重建期间用户访问（重建期间服务会短暂不可用）。
 
 ### 4.5 `everythingsearch.incremental` — 增量索引
 
-使用 SQLite 表 `file_index` 追踪每个文件的 `(filepath, mtime, source_type)`：
+使用 SQLite 表 `file_index` 追踪每个文件的 `(filepath, mtime, size, source_type)`：
 
-- **新增/修改文件**：经 `build_pipeline_index()` 写入稀疏库与 Chroma；修改时先删除旧 chunk
-- **删除文件**（磁盘上不存在）：从稀疏库、Chroma 与状态表中移除
+- **新增/修改文件**：经 `build_pipeline_index()` 写入稀疏库，并把向量写入 `embedding_cache.db`；修改时先删除旧 chunk
+- **删除文件**（磁盘上不存在）：从稀疏库与状态表中移除；失效向量由 GC 回收
 - **未变文件**：跳过
-- **Dense 缺失回退全量**：若触发全量重建且 `build_pipeline_index()` 失败，进程 **exit(1)**，不静默继续
+- **Chroma 回退**：若 Dense collection 缺失则转全量重建；若全量重建失败，进程 **exit(1)**，不静默继续
 
 **MWeb 可选开关**：
 
@@ -415,7 +417,7 @@ python -m everythingsearch.incremental --full   # 完整重建（见下）
 make index-full                                 # 同上
 ```
 
-**全量 CLI（v2.5.0 目标；当前 v2.4.0 仅支持 `--full`）**：默认删除 embedding / scan 缓存及派生索引；高阶可选 `--keep-embedding-cache`、`--keep-scan-cache`、`--keep-caches`、`--resume`、`--dry-run`。语义表见 §4.4.1；操作说明见 §6「完整重建索引」与 [INSTALL.md](INSTALL.md) §6。
+**全量 CLI**：默认删除 embedding / scan 缓存及派生索引；高阶可选 `--keep-embedding-cache`、`--keep-scan-cache`、`--keep-caches`、`--resume`、`--dry-run`。语义表见 §4.4.1；操作说明见 §6「完整重建索引」与 [INSTALL.md](INSTALL.md) §6。
 
 ```bash
 # 或（在仓库根目录）:
@@ -572,8 +574,6 @@ caffeinate -i nohup ./venv/bin/python -m everythingsearch.incremental --full >> 
 
 `--resume` 在配置指纹与 checkpoint 不一致时会拒绝续跑，应去掉 `--resume` 做默认全量。`caffeinate -i` 防止睡眠中断进程。
 
-> **版本说明**：v2.5.0 文档已描述上述 CLI；若当前安装尚未升级到实现该行为的版本，实际 wipe 范围可能仍为 v2.4.0 逻辑，以进程启动日志为准。
-
 ### 索引进度与成本提示
 
 全量构建和增量更新都会在开始前输出文件规模、预计索引块、预计输入 Token、预计远端 embedding 文本数和预计耗时。运行中每 30 秒输出一次进度，包含已耗时、已处理文件数、已写入 Sparse/Dense 索引块、embedding 缓存命中、远端 embedding 文本数、预计剩余耗时和剩余 Token。
@@ -689,7 +689,7 @@ readlink -f ./venv/bin/python
 
 ### 更换 Embedding 模型
 
-修改 `config.py` 中的 `EMBEDDING_MODEL`（需为 DashScope 支持的模型名），然后执行 **默认** `make index-full`（v2.5.0 起会删除旧 embedding 缓存；当前 v2.4.0 仍按 cache key 区分模型，未命中部分会重新调 API）。改模型后**不要**使用 `--keep-embedding-cache`，除非明确知道自己在做什么。
+修改 `config.py` 中的 `EMBEDDING_MODEL`（需为 DashScope 支持的模型名），然后执行 **默认** `make index-full`（会删除旧 embedding 缓存并重新生成向量）。改模型后**不要**使用 `--keep-embedding-cache`，除非明确知道自己在做什么。
 
 ### 修改定时任务时间
 

@@ -1,28 +1,28 @@
-# 检索准确率优先改造技术设计
+# 检索架构与准确率技术设计
 
 [English](SEARCH_ACCURACY_TECHNICAL_DESIGN.en.md) | [中文](SEARCH_ACCURACY_TECHNICAL_DESIGN.md)
 
 ## 1. 状态
 
-本文档是 EverythingSearch 检索准确率优先改造的发布版技术设计。它描述的是下一阶段计划实施的目标架构，不代表当前稳定版本已经具备这些能力。
+本文档描述 EverythingSearch 当前的检索架构、索引结构与准确率取舍，对应已实现的主链路。
 
-已确认的实施决策：
+设计约束：
 
-1. 允许搜索时调用远端 rerank API。
-2. 接受切换 embedding 默认模型后全量重建索引。
-3. 接受新增独立 SQLite FTS 数据库文件。
-4. 代码文件检索不作为一等场景，首轮不做代码结构专用切块。
+1. 搜索时允许调用远端 rerank API。
+2. embedding 模型可替换；切换模型后需要重建索引。
+3. 稀疏索引使用独立的 SQLite FTS5 数据库。
+4. 代码文件检索不作为一等场景，不做代码结构专用切块。
 
 ## 2. 设计目标
 
-本次改造按以下优先级执行：
+设计按以下优先级执行：
 
 1. 准确率优先，重点提升 Top1、Top3、Top10 结果质量。
 2. 性能次级，但必须通过候选规模、超时和降级策略保持可控。
-3. 不兼容旧索引格式也可以接受。
+3. 索引格式可以随架构演进；升级通过迁移脚本或全量重建完成。
 4. 外部模型可替换，主链路接口必须稳定。
 
-## 3. 目标查询链路
+## 3. 查询链路
 
 ```text
 SearchRequest
@@ -45,7 +45,7 @@ SearchRequest
 - `FileAggregator`：把 chunk 级结果聚合成文件级排序。
 - `ResultPresenter`：输出当前 API / UI 可消费的结果格式。
 
-## 4. 目标索引链路
+## 4. 索引链路
 
 ```text
 FileScanner
@@ -54,29 +54,30 @@ FileScanner
   -> ChunkNormalizer
   -> SparseIndexWriter
   -> DenseIndexWriter
-  -> IndexManifestWriter
+  -> Checkpoint / Staging
 ```
 
 索引侧同时写入两套索引：
 
 - 稀疏索引：`data/sparse_index.db`，用于 FTS5 / BM25 检索。
-- 稠密索引：向量库，第一阶段通过适配层继续使用 ChromaDB。
+- 稠密索引：向量存放在 `embedding_cache.db`；服务启动时从 `sparse_chunks` + `embedding_cache` 构建 NumPy flat 精确矩阵。Chroma 仅作为可选回退后端。
 
 ## 5. 技术选型
 
 | 层级 | 选型 | 结论 |
 | --- | --- | --- |
-| 稀疏索引 | SQLite FTS5 | 默认落地方案 |
-| 稠密索引 | ChromaDB 适配层 | 第一阶段保留，后续可替换 |
-| embedding | `text-embedding-v4` 作为候选，`text-embedding-v2` 作为 baseline | 通过 benchmark 决定最终默认 |
-| 融合 | RRF | 默认方案 |
-| reranker | DashScope `qwen3-rerank` 远端 Provider | 默认准确率验证路径 |
-| 文件聚合 | 自研 file aggregation scorer | 默认方案 |
+| 稀疏索引 | SQLite FTS5（contentless + rowid 删除） | 当前实现 |
+| 稠密索引 | NumPy flat 精确余弦（服务启动时构建矩阵） | 当前默认；Chroma 可选回退 |
+| embedding | `text-embedding-v4`（1024 维） | 当前默认；可替换，切换需重建索引 |
+| 融合 | RRF | 当前实现 |
+| reranker | DashScope `qwen3-rerank` 远端 Provider | 当前默认 |
+| 文件聚合 | 自研 file aggregation scorer | 当前实现 |
 | 评测 | Top1 Accuracy、MRR@10、NDCG@10、Recall@10/50、P50/P95 Latency | 默认指标 |
+| SQLite | 3.43+ | FTS5 `contentless_delete` 要求 |
 
 ## 6. 模块结构
 
-建议新增模块：
+模块结构：
 
 ```text
 everythingsearch/
@@ -84,16 +85,19 @@ everythingsearch/
 │   ├── models.py
 │   ├── query_planner.py
 │   ├── sparse_retriever.py
-│   ├── dense_retriever.py
+│   ├── flat_dense_index.py
+│   ├── flat_dense_retriever.py
+│   ├── dense_retriever.py          # Chroma 可选回退
 │   ├── fusion.py
-│   └── reranker.py
-├── ranking/
-│   └── file_aggregator.py
+│   ├── reranking.py
+│   └── aggregation.py
 ├── indexing/
-│   ├── chunking.py
+│   ├── document_scan.py
 │   ├── chunk_models.py
+│   ├── chunk_conversion.py
 │   ├── sparse_index_writer.py
-│   └── dense_index_writer.py
+│   ├── dense_index_writer.py
+│   └── pipeline_indexer.py
 └── evaluation/
     ├── metrics.py
     ├── benchmark_runner.py
@@ -113,7 +117,7 @@ class IndexedChunk:
     filename: str
     source_type: str
     filetype: str
-    chunk_type: Literal["filename", "heading", "content", "table", "slide"]
+    chunk_type: Literal["filename", "heading", "content", "table", "slide", "code"]
     title_path: tuple[str, ...]
     content: str
     embedding_text: str
@@ -133,7 +137,7 @@ class QueryPlan:
     normalized_query: str
     sparse_query: str
     dense_query: str
-    query_type: Literal["exact", "semantic", "hybrid", "filename"]
+    query_type: Literal["exact", "semantic", "hybrid", "filename", "code"]
     exactness_level: Literal["low", "medium", "high"]
     source_filter: str | None
     date_field: Literal["mtime", "ctime"]
@@ -143,6 +147,8 @@ class QueryPlan:
     dense_top_k: int
     fusion_top_k: int
     rerank_top_k: int
+    path_filter: str | None = None
+    filename_only: bool = False
 ```
 
 ### 7.3 `SearchCandidate`
@@ -164,12 +170,14 @@ class SearchCandidate:
     sparse_score: float | None
     dense_score: float | None
     fusion_score: float
+    rerank_rank: int | None
+    rerank_score: float | None
     metadata: Mapping[str, str | int | float | bool]
 ```
 
 ## 8. 稀疏检索设计
 
-新增数据库：
+数据库：
 
 ```text
 data/sparse_index.db
@@ -200,11 +208,13 @@ CREATE VIRTUAL TABLE sparse_chunks_fts USING fts5(
     path_text,
     heading_text,
     content_text,
-    chunk_id UNINDEXED,
-    file_id UNINDEXED,
+    content = '',
+    contentless_delete = 1,
     tokenize = 'unicode61'
 );
 ```
+
+FTS 通过 `rowid` 与 `sparse_chunks` 关联：不重复保存分词正文，删除按 rowid 完成。
 
 默认 BM25 字段权重：
 
@@ -219,14 +229,19 @@ content_text: 1.0
 
 - 用户输入经 jieba `cut_for_search` 分词后，每个 token 转为 FTS5 子句并用 `AND` 连接。
 - 纯字母/数字/CJK 的 token 使用前缀匹配（`token*`）；含特殊字符的 token 使用引号精确匹配。
-- **跳过纯标点 token**：`unicode61` 不会把 `.`、`-` 等标点编入倒排表。若 jieba 将 `报告.pdf` 切成 `报告`、`.`、`pdf`，旧逻辑会把 `"."` 当作必命中项，导致完整文件名反而 0 命中；现丢弃不含任何可检索字符（`[a-zA-Z0-9` + CJK]）的 token。
+- **跳过纯标点 token**：`unicode61` 不会把 `.`、`-` 等标点编入倒排表。jieba 可能把 `报告.pdf` 切成 `报告`、`.`、`pdf`；`.` 不会进入倒排表，因此不含任何可检索字符（`[a-zA-Z0-9` + CJK]）的 token 会被丢弃，避免完整文件名反而 0 命中。
 - `filename_only=true` 时，整体查询包装为 `{filename} : …`，仅在文件名字段检索。
 
-如果 benchmark 证明 `unicode61` 对中文短词、人名或文件名片段效果不足，再新增 trigram 辅助索引。
+如果 benchmark 证明 `unicode61` 对中文短词、人名或文件名片段效果不足，再评估 trigram 辅助索引。
 
 ## 9. 稠密检索设计
 
-第一阶段继续使用 ChromaDB，但只通过接口访问：
+稠密检索默认使用 NumPy flat 精确索引，仍通过统一接口访问：
+
+- 向量唯一存放在 `embedding_cache.db`；
+- 服务启动时从 `sparse_chunks` 关联 live chunk，读取向量并构建归一化矩阵；
+- 查询时做 matmul + argpartition，source/date/path 用布尔 mask；
+- Chroma 仅作为可选回退（`DENSE_BACKEND="chroma"`），实现同一接口。
 
 ```python
 class DenseRetriever(Protocol):
@@ -245,15 +260,15 @@ class EmbeddingProvider(Protocol):
         """生成查询向量。"""
 ```
 
-默认候选配置：
+默认配置：
 
 ```python
 EMBEDDING_MODEL = "text-embedding-v4"
-EMBEDDING_DIMENSION = 1024
-EMBEDDING_TEXT_MAX_CHARS = 1600
+EMBEDDING_DIMENSIONS = 1024
+EMBED_MAX_CHARS = 600
 ```
 
-最终默认模型必须由 benchmark 决定。
+模型可通过配置替换；切换模型后需要重建索引。
 
 ### 9.1 DashScope Embedding API 限速与重试（中国内地）
 
@@ -310,13 +325,13 @@ class Reranker(Protocol):
 默认配置：
 
 ```python
-RERANK_ENABLED = True
-RERANK_PROVIDER = "dashscope"
 RERANK_MODEL = "qwen3-rerank"
-RERANK_TOP_K = 50
-RERANK_TIMEOUT_SEC = 8
-RERANK_MAX_CANDIDATES = 60
+RERANK_TOP_N = 50
+RERANK_MAX_DOC_CHARS = 2000
+SEARCH_TIMEOUT_SECONDS = 30
 ```
+
+重排与召回共享端到端超时预算；超时或异常时回退到 RRF 顺序。
 
 降级规则：
 
@@ -327,7 +342,7 @@ RERANK_MAX_CANDIDATES = 60
 
 ## 11. 文件聚合排序
 
-文件级排序替换当前“每文件只保留最佳 chunk”的策略。
+文件级排序在候选 chunk 上聚合。
 
 ```python
 class FileAggregator(Protocol):
@@ -353,34 +368,31 @@ file_score =
   - large_file_penalty
 ```
 
-**分组键**：聚合前按**物理文件路径** `filepath` 归并 chunk（`filepath` 为空时回退 `file_id`）。旧版 Chroma 在缺少稳定 `file_id` 时，同一文件的不同 chunk 可能携带不同 ID；若仅按 `file_id` 分组会在 CLI/Web 结果中重复展示并干扰排序。路径是跨稀疏/稠密双写索引的最稳定关联键。
+**分组键**：聚合前按**物理文件路径** `filepath` 归并 chunk（`filepath` 为空时回退 `file_id`）。路径是跨稀疏/稠密索引最稳定的关联键，也能避免同一文件因 chunk 元数据差异被重复展示。
 
-所有权重先暴露为配置，最终由 benchmark 调整。
+所有权重均可配置，按 benchmark 调整。
 
 ## 12. 切块策略
 
-首轮按文档结构优化，但不做代码 AST：
+按文档结构做轻量切分，不做代码 AST：
 
-- Markdown：按标题层级切分。
-- PDF：按页和段落切分，短标题行进入标题路径。
-- Word：按段落样式识别标题，表格单独生成 table chunk。
-- PPT：每页一个 slide chunk，页标题进入标题路径。
-- Excel：按 sheet、表头和行窗口生成 table chunk。
+- Markdown：按标题层级切分，标题进入 `title_path`。
+- PDF / Word / Excel / PPT：抽取文本后按字符递归切分；PDF 的短标题行进入 `title_path`。
 - 代码：按普通文本处理，不作为一等场景。
 
-推荐初始大小：
+当前参数：
 
 ```text
-content_chunk_target_chars = 900
-content_chunk_max_chars = 1400
-content_chunk_overlap_chars = 120
-rerank_text_max_chars = 1200
-embedding_text_max_chars = 1600
+CHUNK_SIZE = 500
+CHUNK_OVERLAP = 80
+MAX_CONTENT_LENGTH = 20000
+EMBED_MAX_CHARS = 600
+RERANK_MAX_DOC_CHARS = 2000
 ```
 
 ## 13. Benchmark
 
-新增评测集：
+评测集：
 
 ```text
 everythingsearch/evaluation/datasets/search_eval.jsonl
@@ -411,30 +423,13 @@ everythingsearch/evaluation/datasets/search_eval.jsonl
 - `P95LatencyMs`
 - `RerankFallbackRate`
 
-实验组：
+当前对照：`flat`（默认）与 `chroma`（可选回退）。
 
-```text
-baseline_current
-sparse_fts_only
-dense_only_v2
-dense_only_v4
-sparse_dense_rrf
-sparse_dense_rrf_rerank
-sparse_dense_rrf_rerank_file_agg
-```
+## 14. 扩展点
 
-## 14. 实施顺序
-
-1. 新增 evaluation benchmark，不改线上搜索。
-2. 新增 FTS5 sparse index 与 sparse retriever。
-3. 新增 QueryPlan 与 retrieval models。
-4. 接入 dense retriever 适配层。
-5. 接入 RRF fusion。
-6. 接入 DashScope reranker provider。
-7. 接入 file aggregator。
-8. 重写结构化 chunking。
-9. 用 benchmark 调整权重与默认模型。
-10. 将新链路切为默认搜索路径。
+- **新增稠密后端**：实现 `DenseRetriever` 接口，通过 `DENSE_BACKEND` 切换。
+- **调整分词**：索引与查询双侧同步修改，用 benchmark 的 Recall@10/50、Top1/Top3、MRR 验证；不为了省空间改分词。
+- **调整解析/切块**：保持 `IndexedChunk` 契约不变。
 
 ## 15. References
 

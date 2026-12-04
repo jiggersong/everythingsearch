@@ -2,6 +2,80 @@
 
 [English](CHANGELOG.en.md) | [中文](CHANGELOG.md)
 
+## [2.6.0] - 2026-12-04
+
+> This release focuses on three things: **a smaller index, more reliable incremental indexing, and an observable search pipeline**. The default dense backend moves from Chroma to a local exact index, together with an index-format upgrade. On the same corpus (5,935 files / 61,697 chunks), index + cache usage drops from **1.93 GiB to ~279 MiB (-85.6%)**, and local dense recall becomes exact instead of approximate.
+
+### Highlights
+
+- **The index no longer eats the disk**: same corpus, 1.93 GiB → ~279 MiB; no more periodic `data/` cleanup.
+- **Faster and exact search**: local dense recall takes ~6 ms per query (vs ~500 ms with Chroma) and returns exact Top-K instead of approximate results.
+- **More reliable incremental indexing**: a parse failure no longer deletes the old index; rsync/backup-restore cases with unchanged mtime but changed content are now detected.
+- **Observable and maintainable**: search-pipeline logs and request durations are persisted; a new `make index-gc` cleans caches and compacts databases in one command.
+
+### Problems solved
+
+| Before | After |
+| --- | --- |
+| Index/cache footprint is large (measured 1.93 GiB); backups, machine moves, and disk alerts are painful | ~279 MiB for the same index size, about -85.6% |
+| The vector store needs capacity/tombstone/metadata maintenance; deleted files do not reclaim space | The dense index is a local exact matrix; vectors are stored once, deletions take effect immediately, and no ANN structure needs maintenance |
+| Incremental updates delete FTS rows per chunk, which gets slow with many files | Deletes are row-located: a 77-chunk file drops from ~3.9 s to ~5 ms |
+| A parse failure deletes the old index first, so the file may disappear from search | Read succeeds before deleting; on failure the old index is kept and the next run retries |
+| `rsync`/backup restores with unchanged mtime but changed content are missed | mtime + size are both checked; legacy state databases are backfilled automatically |
+| Search-pipeline logs are invisible, so slow queries cannot be diagnosed | `logs/app_info.log` plus request durations in the access log |
+| Caches and indexes only grow; no maintenance entry point | `make index-gc` (GC + VACUUM + FTS optimize) |
+
+### New and improved
+
+**A smaller local index**
+- The sparse index no longer stores a second copy of tokenized text; deletes are row-located. `sparse_index.db` goes from 387 to 138 MiB.
+- Dense retrieval now defaults to a local exact index (`DENSE_BACKEND="flat"`). Vectors live in `embedding_cache.db` and are loaded at service start; Chroma remains an optional fallback (`DENSE_BACKEND="chroma"`).
+- The vector cache supports float16 + 16 KB pages (`EMBED_VECTOR_STORAGE_FORMAT="blob_float16"`), and the parse cache is compressed. The vector cache drops from 589 to ~123 MiB; the parse cache drops from 400 to ~15 MiB.
+
+**Faster and more accurate local search**
+- Dense recall moves from approximate ANN to an exact matrix; Top-K overlaps the previous version 9–10/10 in A/B tests, with the differences coming from the old approximate index missing results.
+- source / date / path filters run directly on the local index; the date-range filter also fixes an error in the previous Chroma path.
+
+**More reliable incremental indexing**
+- Read-before-delete: on a parse failure the old index is kept, the state database is not updated, and the next run retries.
+- Change detection now includes size; legacy state databases with empty `size` are backfilled automatically.
+- FTS rows are no longer deleted per chunk; Sparse delete failures are no longer swallowed.
+- New `make index-gc`: embedding cache GC + scan/sparse VACUUM + FTS optimize. Dry-run by default; run with `ARGS="--apply"` (briefly pauses the service).
+
+**Observability**
+- `everythingsearch` pipeline logs (QueryPlan / Recall / Fusion / local index build) go to `logs/app_info.log`.
+- Access logs include request duration for slow-query diagnosis.
+
+**Configuration and migrations**
+- New `DENSE_BACKEND` (`flat` / `chroma`) and `EMBED_VECTOR_STORAGE_FORMAT` (`blob_float16` / `blob_float32`) settings.
+- New migration scripts: `migrate_sparse_fts_contentless.py`, `migrate_embedding_cache_float16.py`, `rebuild_dense_from_cache.py` (for the Chroma fallback).
+- `INSTALL` / `README` now state the hard SQLite >= 3.43 requirement and a self-check command; `install.sh` enforces it before installing.
+
+### Upgrading from 2.5.8
+
+1. **SQLite version**: 3.43+ is required. Check with `python -c "import sqlite3; print(sqlite3.sqlite_version)"`; `install.sh` enforces it, and manual installs should verify it first.
+2. **Sparse index format**: the old full-text index needs a migration; choose one:
+   - Stop the service and run `./venv/bin/python scripts/migrate_sparse_fts_contentless.py --apply` (~40 s, no re-parsing/re-embedding);
+   - Or run `make index-full` to rebuild.
+3. **Vector format (optional)**: to use float16 and save disk:
+   - Stop the service and run `./venv/bin/python scripts/migrate_embedding_cache_float16.py --apply`;
+   - Set `EMBED_VECTOR_STORAGE_FORMAT = "blob_float16"` in `config.py`.
+   - If you do not migrate, keep `"blob_float32"`; functionality is unchanged.
+4. **Chroma directory**: `data/chroma_db` is no longer created by default. If it exists from a previous install, you can remove it after confirming the new index works. Switching back to `DENSE_BACKEND="chroma"` requires `make index-full`.
+5. **First start**: the service builds the local exact index from `sparse_chunks` + `embedding_cache` in about 0.5–1 s; `/api/health` still reports `document_count=61,697`.
+
+### Compatibility and rollback
+
+- Migration scripts back up (`*.bak`), verify counts/samples, and only then swap; failures can be rolled back from the backup.
+- An old `config.py` remains usable: missing `DENSE_BACKEND` / `EMBED_VECTOR_STORAGE_FORMAT` fall back to `flat` / `blob_float32`; skipping the vector-format migration does not affect functionality.
+- Rolling back the code to 2.5.8 also requires restoring the index format (the old code does not understand the new sparse index or local dense index). Use a pre-migration backup, or run `make index-full` with the old code.
+
+### Verification
+
+- 392 automated tests pass.
+- Real data: 5,935 files, 61,697 chunks; index + cache 1,932 MiB → 278.8 MiB.
+- Four real queries plus source/date/path/exact/filename filter regressions pass; `/api/health` returns 200.
+
 ## [2.5.8] - 2026-11-30
 
 ### Reliability (post-incident remediation for the 2026-11-20 outage)

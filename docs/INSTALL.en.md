@@ -14,8 +14,17 @@ This guide explains how to install EverythingSearch on a fresh macOS machine and
 | Disk space | At least 500MB |
 | Network | Required for install and indexing; browser smart search and interpretation also need DashScope; `GET /api/search` can run without outbound calls once vectors already exist |
 | Python | 3.10 or 3.11 |
+| SQLite | 3.43 or newer (bundled with Python; required for FTS5 `contentless_delete`) |
 | External account | DashScope API key |
 | Optional software | MWeb, only if you want MWeb source indexing |
+
+> **SQLite version check**: `install.sh` enforces SQLite >= 3.43 before installing and exits if it is older. For a manual install, check it first:
+>
+> ```bash
+> python3 -c "import sqlite3; print(sqlite3.sqlite_version)"
+> ```
+>
+> Below 3.43, the sparse index's FTS5 `contentless_delete` fails with an explicit error (no silent fallback). Upgrading Python (Homebrew `python@3.11` is recommended) usually brings a newer SQLite.
 
 ## 1. Get an API Key
 
@@ -33,7 +42,7 @@ cd /path/to/EverythingSearch
 
 The installer can:
 
-1. Check or install Homebrew and Python.
+1. Check or install Homebrew and Python (and verify SQLite >= 3.43).
 2. Create the virtual environment and install dependencies.
 3. Guide you through API key, target directory, and optional MWeb setup.
 4. Optionally install launchd services.
@@ -79,7 +88,7 @@ Configuration notes:
 
 - Runtime settings come from `config.py`; unset values use safe code defaults
 - `MY_API_KEY` and `TARGET_DIR` no longer ship with runnable placeholder values
-- If `PERSIST_DIRECTORY`, `INDEX_STATE_DB`, `SCAN_CACHE_PATH`, or `EMBEDDING_CACHE_PATH` are not set, they default under the repository `data/` directory
+- If `INDEX_STATE_DB`, `SCAN_CACHE_PATH`, or `EMBEDDING_CACHE_PATH` are not set, they default under the repository `data/` directory; `PERSIST_DIRECTORY` is only used when `DENSE_BACKEND="chroma"`
 
 ### 3.3 Build the First Index
 
@@ -134,7 +143,9 @@ The full configuration matrix lives in [PROJECT_MANUAL.en.md](PROJECT_MANUAL.en.
 | `MWEB_LIBRARY_PATH` | macOS default path | Override only if MWeb is installed in a non-standard location |
 | `MWEB_DIR` | `data/mweb_export` | Local export landing zone for MWeb notes |
 | `SPARSE_TOP_K` | `120` | Candidate chunk count for SQLite FTS5 sparse retrieval |
-| `DENSE_TOP_K` | `120` | Candidate chunk count for vector database dense retrieval |
+| `DENSE_BACKEND` | `flat` | Dense backend: `flat` (NumPy exact index, default) or `chroma` (optional fallback) |
+| `EMBED_VECTOR_STORAGE_FORMAT` | `blob_float16` | Vector cache format: `blob_float16` (default, ~half the disk) or `blob_float32` |
+| `DENSE_TOP_K` | `120` | Candidate chunk count for dense retrieval |
 | `FUSION_TOP_K` | `200` | Candidate chunk count after RRF fusion sorting |
 | `RERANK_MODEL` | `qwen3-rerank` | Precise ranking model (depends on DashScope, e.g., `qwen3-rerank`, `gte-rerank`) |
 | `CHUNK_SIZE` | `500` | Chunk size for indexing |
@@ -225,13 +236,13 @@ make stop
 
 After incremental indexing completes, the search service is **restarted automatically** to load new data (if launchd is not managing the service and auto-restart fails, follow the log and run `./scripts/run_app.sh start` manually).
 
-Incremental indexing first reports added, modified, and deleted file counts plus estimated cost. If the current vector collection is missing, it explicitly falls back to a full rebuild.
+Incremental indexing first reports added, modified, and deleted file counts plus estimated cost. With the Chroma fallback, a missing vector collection triggers an explicit full rebuild; the flat backend has no such check.
 
 ### Full Rebuild
 
 `make index-full` (or `incremental --full`) rebuilds the index from scratch so it matches your current `config.py` and on-disk files.
 
-> **Target behavior from v2.5.0** (docs updated; running processes may still use the v2.4.0 implementation until the code ships): the default is a **true full rebuild**—in addition to sparse / chroma / index_state, it **deletes** `embedding_cache.db` and `scan_cache.db` so stale caches cannot cause search inconsistencies. This may cost more time and Embedding tokens, but the outcome is the most reliable.
+> **Default full rebuild**: the default is a **true full rebuild**—it rebuilds the sparse index and vector data, and **deletes** `embedding_cache.db` and `scan_cache.db` so caches cannot cause search inconsistencies with the current config. This may cost more time and Embedding tokens, but the outcome is the most reliable.
 
 **Recommended flow (typical users)**
 
@@ -289,8 +300,6 @@ caffeinate -i ./venv/bin/python -m everythingsearch.incremental --full --keep-em
      ```
      Zero rows in both → the file was never indexed here; place it under `TARGET_DIR` and run `make index` or incremental indexing.
   4. **Extension and filters**: check supported types; path/date/filename-only filters on the Web UI narrow results.
-  5. **Full filename with extension fails on very old indexes**: rebuild with `make index-full` or search without the extension.
-  6. **Same file listed twice (v2.3.4 and earlier)**: common with legacy Chroma `file_id`s after upgrading from v1.x; v2.3.5+ dedupes by physical path; a full reindex aligns `file_id`s.
 - **`error: externally-managed-environment` during install**: use the project virtualenv pip instead of the system pip.
 - **launchd startup keeps failing**: rerun `./scripts/install_launchd_wrappers.sh` and verify the generated wrapper paths.
 - **No DashScope key on this machine**: indexing cannot generate vectors, and browser smart search is disabled; the UI falls back to `GET /api/search` only.
@@ -307,7 +316,7 @@ caffeinate -i ./venv/bin/python -m everythingsearch.incremental --full --keep-em
 | `etc/config.example.py` | Config template |
 | `everythingsearch/app.py` | Flask entry and route registration |
 | `everythingsearch/retrieval/` | ★ Core multi-way retrieval pipeline (query_planner / sparse / dense / fusion / reranking / aggregation) |
-| `everythingsearch/indexing/` | Dual-write index components (FTS5 sparse + ChromaDB dense) |
+| `everythingsearch/indexing/` | Index components (FTS5 sparse + NumPy flat dense; Chroma as optional fallback) |
 | `everythingsearch/services/` | Service layer |
 | `everythingsearch/request_validation.py` | Request parsing and validation |
 | `everythingsearch/infra/` | Settings, rate limiting, logging-related infrastructure |
@@ -326,8 +335,17 @@ git pull
 ./venv/bin/pip install -r requirements/base.txt
 ./scripts/install_launchd_wrappers.sh
 make index-full
+# Existing-index migration (optional; avoids a full re-parse):
+# ./venv/bin/python scripts/migrate_sparse_fts_contentless.py --apply
+# Optional: convert the vector cache to float16 (stop the service first):
+# ./venv/bin/python scripts/migrate_embedding_cache_float16.py --apply
+# then set EMBED_VECTOR_STORAGE_FORMAT = "blob_float16" in config.py.
+# Periodic maintenance (briefly pauses the service):
+# make index-gc ARGS="--apply"
 ./scripts/run_app.sh restart
 ```
+
+`index-gc` removes unreachable document vectors and also clears the query vector cache; the next semantic query re-embeds (negligible per-query cost).
 
 Back up `config.py` before updating. Merging code does not auto-migrate custom settings; see `docs/CHANGELOG.md` for breaking changes.
 

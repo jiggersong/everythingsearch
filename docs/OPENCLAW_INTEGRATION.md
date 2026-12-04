@@ -177,7 +177,7 @@ When the index is available, do not use find / mdfind / locate / glob instead of
 
 1. File still under `TARGET_DIR` and indexed — see [INSTALL.md](INSTALL.md) §7 (SQL checks).
 2. CLI `out_of_scope` on very short queries — use a fuller sentence or `GET /api/search`.
-3. Full filenames like `report.pdf` failing — run `make index-full` or search without the extension.
+3. Full filename not found — ensure the file is indexed (SQL check in [INSTALL.en.md](INSTALL.en.md) §7); run `make index-full` or search without the extension.
 4. Duplicate rows for one file — run `make index-full` to rebuild consistent `file_id` metadata.
 
 **Further reading:**

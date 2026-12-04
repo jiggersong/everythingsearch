@@ -9,7 +9,7 @@ It lets users find local documents, code, and materials quickly using natural la
 
 ### Core Capabilities
 
-- **Hybrid Retrieval Pipeline**: Integrates SQLite FTS5 for sparse retrieval and ChromaDB for dense vector retrieval, using Reciprocal Rank Fusion (RRF) to merge candidate chunks across filenames, headings, and document content without supervision.
+- **Hybrid Retrieval Pipeline**: Integrates SQLite FTS5 for sparse retrieval and a NumPy flat exact index for dense retrieval (Chroma optional fallback), using Reciprocal Rank Fusion (RRF) to merge candidate chunks across filenames, headings, and document content without supervision.
 - **Intent Recognition & Query Planning**: Employs an LLM to parse natural language search intents dynamically, generating structured query plans with path filters, date ranges, and exact-match fallback constraints.
 - **Two-stage Reranking Architecture**: Leverages a remote Rerank model for deep semantic scoring of initial RRF candidates, coupled with a file-level score aggregator to drastically improve Top-K accuracy.
 - **Incremental Indexing & Multi-level Caching**: Provides mtime-based incremental file scanning paired with an SQLite persistent cache for embeddings and an in-memory cache for queries, heavily reducing API overhead and latency.
@@ -49,7 +49,7 @@ It lets users find local documents, code, and materials quickly using natural la
 │  query_planner  ──→  Intent parsing, query planning   │
 │       │                                                │
 │       ├──→  sparse_retriever (SQLite FTS5)            │
-│       └──→  dense_retriever  (ChromaDB)               │
+│       └──→  dense_retriever  (NumPy flat)             │
 │                    │                                   │
 │                    ▼                                   │
 │            fusion (RRF rank fusion)                    │
@@ -63,7 +63,7 @@ It lets users find local documents, code, and materials quickly using natural la
                         │
 ┌───────────────────────▼──────────────────────────────┐
 │   Dual storage engines                                │
-│   ChromaDB (dense vector) + SQLite FTS5 (sparse text)  │
+│   NumPy flat (dense) + SQLite FTS5 (sparse text)      │
 └───────────────────────┬──────────────────────────────┘
                         │
 ┌───────────────────────▼──────────────────────────────┐
@@ -85,8 +85,8 @@ It lets users find local documents, code, and materials quickly using natural la
 | Language        | Python 3.11                                  | Recommended 3.11 (or 3.10); install dependencies in a virtual environment |
 | Orchestration   | LangChain                                    | Document load, chunking, and vectorization pipeline                       |
 | Embedding model | Aliyun DashScope text-embedding-v4 (1024-dim) | Default in config template; index and query must use the same model/dims |
-| Vector database | ChromaDB                                     | Local file-based database; no Docker required             |
-| Sparse index    | SQLite FTS5                                  | Full-text search with BM25 weighted scoring              |
+| Dense index      | NumPy flat (exact cosine)                    | In-memory matrix built from `embedding_cache.db` at startup; Chroma optional fallback |
+| Sparse index    | SQLite FTS5 (SQLite >= 3.43)                 | Contentless full-text search with BM25 weighted scoring  |
 | Web framework   | Flask + Gunicorn                             | Dev / production HTTP service             |
 | File parsing    | pypdf / python-docx / openpyxl / python-pptx | Extract content from PDF, Word, Excel, PPT                                |
 | Frontend        | Single-file HTML + CSS + JS                  | No Node.js build step                                                     |
@@ -147,9 +147,8 @@ EverythingSearch/
 │       └── icon.png
 ├── skills/                   # Agent Skill (supports Cursor/Claude for local API integration)
 ├── data/                     # Local data and cache (default paths; do not commit)
-│   ├── chroma_db/            # ChromaDB vector store
 │   ├── sparse_index.db       # FTS5 sparse index database
-│   ├── embedding_cache.db
+│   ├── embedding_cache.db    # vector cache (source for the dense index)
 │   ├── rebuild_checkpoint.db   # full-rebuild phase checkpoint (optional)
 │   ├── rebuild_staging.db      # full-rebuild staging (optional)
 │   ├── scan_cache.db
@@ -234,7 +233,7 @@ Runtime settings come from repository-root `config.py`; unset values use safe de
 | `EMBEDDING_DIMENSIONS`         | `1024`                                         | v4 vector dimensions                                                                                |
 | `EMBEDDING_DOCUMENT_TEXT_TYPE` | `document`                                     | Index-side text_type (DashScope v4)                                                                 |
 | `EMBEDDING_QUERY_TEXT_TYPE`    | `query`                                        | Query-side text_type                                                                                |
-| `EMBED_VECTOR_STORAGE_FORMAT`  | `blob_float32`                                 | Cached vector storage (float32 only today)                                                          |
+| `EMBED_VECTOR_STORAGE_FORMAT`  | `blob_float16`                                 | Vector cache format: `blob_float16` (default) / `blob_float32`                                      |
 | `EMBED_RATE_RPS_LIMIT`         | `28`                                           | Embedding API requests per second cap (official 30, slight headroom)                                |
 | `EMBED_RATE_TPM_LIMIT`         | `1100000`                                      | Embedding API input tokens per minute cap (official 1,200,000)                                      |
 | `EMBED_MAX_INFLIGHT`           | `6`                                            | Max concurrent in-flight embedding requests                                                         |
@@ -262,6 +261,7 @@ Runtime settings come from repository-root `config.py`; unset values use safe de
 | `SPARSE_PATH_WEIGHT`           | `3.0`                                          | Sparse path BM25 weight                                                                            |
 | `SPARSE_HEADING_WEIGHT`        | `4.0`                                          | Sparse heading BM25 weight                                                                         |
 | `SPARSE_CONTENT_WEIGHT`        | `1.0`                                          | Sparse content BM25 weight                                                                         |
+| `DENSE_BACKEND`                | `flat`                                         | Dense backend: `flat` (local exact index) / `chroma` (optional fallback)                            |
 | `DENSE_TOP_K`                  | `120`                                          | Vector dense retrieval candidate count                                                             |
 | `FUSION_TOP_K`                 | `200`                                          | Candidates after RRF fusion                                                                        |
 | `RRF_K`                        | `60`                                           | RRF fusion smoothing constant                                                                      |
@@ -276,10 +276,10 @@ Runtime settings come from repository-root `config.py`; unset values use safe de
 | `AGG_EXACT_BONUS`              | `0.10`                                         | File aggregation: exact match bonus                                                                |
 | `AGG_MULTI_HIT_BONUS`          | `0.05`                                         | File aggregation: multi-chunk hit bonus                                                            |
 | `AGG_LARGE_FILE_PENALTY`       | `0.05`                                         | File aggregation: large file penalty                                                               |
-| `INDEXER_BATCH_SIZE`           | `50`                                           | Dense full-rebuild Chroma upsert outer batch size (cap 50)                                         |
-| `SPARSE_INDEX_BATCH_SIZE`      | `5000`                                         | Sparse write batch size (**v2.5.0 code**; decoupled from Dense)                                      |
+| `INDEXER_BATCH_SIZE`           | `50`                                           | Dense embedding/write outer batch size (cap 50)                                                    |
+| `SPARSE_INDEX_BATCH_SIZE`      | `5000`                                         | Sparse write batch size (decoupled from Dense)                                                      |
 | `SPARSE_CHECKPOINT_INTERVAL`   | `5000`                                         | Progress checkpoint interval in chunks (Sparse/Dense)                                              |
-| `SPARSE_TOKENIZE_WORKERS`      | `0`                                            | Parallel jieba workers; 0 = auto (**v2.5.0 code**)                                                 |
+| `SPARSE_TOKENIZE_WORKERS`      | `0`                                            | Parallel jieba workers; 0 = auto                                                                   |
 | `EMBED_MAX_CHARS`              | `600`                                          | Max characters per embedding text                                                                  |
 | `TRUST_PROXY`                  | `False`                                        | Trust `X-Forwarded-For` from a reverse proxy (for per-IP rate limiting)                             |
 | `NL_INTENT_MODEL`              | `qwen3.7-flash`                                | NL intent model (JSON Mode–capable; call site sets `enable_thinking=False`)                         |
@@ -297,7 +297,7 @@ Runtime settings come from repository-root `config.py`; unset values use safe de
 - Set `MY_API_KEY` in `config.py`; do not commit real keys to the repository or distribution packages
 - The template does not ship a runnable fake default; empty means “not configured,” not an error by itself
 - Without a key: **incremental/full indexing cannot embed** (embeddings require DashScope). The **web UI** falls back to `GET /api/search` only (no intent or interpretation). If the vector DB is also unavailable, search may still error until indexing succeeds with a valid key.
-- The legacy `NL_SEARCH_ENABLED` toggle is removed: when a key is configured, the web UI uses the NL pipeline by default (intent + hybrid search + optional interpretation). See `docs/NL_SEARCH_AND_WEB_UI.md`.
+- With a key configured, the web UI uses the NL pipeline by default (intent + hybrid search + optional interpretation). See `docs/NL_SEARCH_AND_WEB_UI.md`.
 
 ### 4.2 `document_scan.py` — File scan and Document building
 
@@ -327,7 +327,7 @@ The core search engine follows a multi-stage retrieval architecture:
 SearchRequest
   -> QueryPlanner
   -> SparseRetriever (SQLite FTS5)
-  -> DenseRetriever (Embedding / Chroma adapter)
+  -> DenseRetriever (Embedding / flat exact index)
   -> CandidateFusion (RRF)
   -> Reranker (DashScope qwen3-rerank provider)
   -> FileAggregator
@@ -340,19 +340,19 @@ Search execution is protected at the business layer via concurrency control and 
 **Core Pipeline Stages**:
 
 1. **Query Planner**: Generates a structured `QueryPlan` from the frontend request (including optional `path_filter`, `date_field`, etc.). If `exact_focus` is specified, it gracefully degrades to a keyword-focused hybrid mode. Sparse queries convert jieba tokens into FTS5 clauses and **skip punctuation-only tokens** (so full filenames like `report.pdf` are not blocked by a required `.` match).
-2. **Sparse Retriever**: Performs rapid inverted index queries using the newly added `data/sparse_index.db` (SQLite FTS5). Field weighting is governed by configuration keys like `SPARSE_FILENAME_WEIGHT` and `SPARSE_PATH_WEIGHT`.
-3. **Dense Retriever**: Nearest-neighbor search in ChromaDB (minimal metadata only); hydrates body text and `title_path` from `sparse_index.db` via `chunk_store`.
+2. **Sparse Retriever**: Performs inverted index queries against `data/sparse_index.db` (SQLite FTS5). Field weighting is governed by configuration keys like `SPARSE_FILENAME_WEIGHT` and `SPARSE_PATH_WEIGHT`.
+3. **Dense Retriever**: Exact cosine search over the local flat matrix; hydrates body text and `title_path` from `sparse_index.db` via `chunk_store`.
 4. **Candidate Fusion (RRF)**: Applies Reciprocal Rank Fusion to combine sparse and dense results without supervision.
 5. **Reranker (Second-stage Ranking)**: If `RERANK_MODEL` (e.g., DashScope's qwen3-rerank) is configured, the Top N candidates from RRF are sent to the reranking model for deep semantic scoring. Defaults to RRF scores if the reranker times out or degrades.
-6. **File Aggregator**: Replaces the previous "highest-scoring chunk per file" approach with a file-level score aggregation across all candidate chunks, yielding a much more accurate final ranking. Groups by physical `filepath` first to dedupe legacy Chroma rows with inconsistent `file_id`s.
+6. **File Aggregator**: Aggregates scores across all candidate chunks at the file level for a more accurate final ranking. Groups by physical `filepath` first to dedupe duplicate chunks.
 
 ### 4.4 `embedding_cache.py` — Embedding cache and rate limiting
 
 `CachedEmbeddings` subclasses `DashScopeEmbeddings` and checks SQLite before calling the API:
 
 - Key: includes `model`, `dimensions`, `text_type`, `EMBED_VECTOR_STORAGE_FORMAT`, and text hash (prevents v2/v4 or dimension mix-ups)
-- Value: vector stored as `blob_float32` BLOB; `created_at` (Unix timestamp) on write
-- **WAL** mode and a **connection pool**; legacy schemas are migrated on init
+- Value: stored as `EMBED_VECTOR_STORAGE_FORMAT` (default `blob_float16`, `blob_float32` supported); `created_at` (Unix timestamp) on write
+- **WAL** mode and a **connection pool**; schema changes are migrated automatically on init
 - Calls go through `embed_rate_limiter` (**RPS + TPM** dual bucket, per SDK batch—10 texts per call for v4)
 - Remote calls use `dashscope_embed_client` (direct SDK; **not** langchain `embed_with_retry`, which could raise `KeyError: 'request'` on non-200 responses and hide real 429/5xx)
 - **Official limits (Mainland China; shared by `text-embedding-v1`–`v4`)**: RPS **30**, TPM **1,200,000** (input tokens only); see [Alibaba rate-limit docs](https://help.aliyun.com/zh/model-studio/rate-limit) and `SEARCH_ACCURACY_TECHNICAL_DESIGN.en.md` §9.1
@@ -363,23 +363,25 @@ Search execution is protected at the business layer via concurrency control and 
 
 ### 4.4.1 `pipeline_indexer.py` — Sparse/dense write pipeline
 
-Full (`--full`) and incremental writes share `build_pipeline_index()` (**from v2.5.0**, orchestrated by `FullRebuildOrchestrator`; users still run a single `--full` command):
+Full (`--full`) and incremental writes share `build_pipeline_index()` (users still run a single `--full` command):
 
 1. `chunk_conversion.docs_to_indexed_chunks()` produces chunks with compact `title_path` (shared by full and incremental)
-2. **Sparse**: body and `title_path` go to `sparse_index.db`; **from v2.5.0**, parallel jieba + single-connection bulk writes (`SPARSE_INDEX_BATCH_SIZE`, default 5000)
-3. **Sparse optimize**: FTS5 `optimize` **runs by default** after sparse writes on full rebuild; advanced `--skip-sparse-optimize` planned
-4. **Dense**: vectors in Chroma (minimal metadata); outer batch `min(INDEXER_BATCH_SIZE, 50)`
+2. **Sparse**: body and `title_path` go to `sparse_index.db`; parallel jieba + single-connection bulk writes (`SPARSE_INDEX_BATCH_SIZE`, default 5000)
+3. **Sparse optimize**: FTS5 `optimize` **runs by default** after sparse writes on full rebuild; advanced `--skip-sparse-optimize` available
+4. **Dense**: vectors go to `embedding_cache.db` (the flat matrix is built at startup; the Chroma fallback also upserts to Chroma); outer batch `min(INDEXER_BATCH_SIZE, 50)`
 5. **Checkpoint / staging**: in-process resume only; not exposed as multi-step CLI
 
-**Full-rebuild data semantics (v2.5.0 target; see [INSTALL.en.md](INSTALL.en.md))**
+**Full-rebuild data semantics (see [INSTALL.en.md](INSTALL.en.md))**
 
-| Mode | Wipe embedding cache | Wipe scan cache | Wipe sparse/chroma |
+| Mode | Wipe embedding cache | Wipe scan cache | Wipe sparse/vector data |
 |------|---------------------|-----------------|-------------------|
 | Default `--full` | yes | yes | yes |
 | `--keep-embedding-cache` | no | yes | yes |
 | `--keep-scan-cache` | yes | no | yes |
 | `--keep-caches` | no | no | yes |
 | `--resume` | **no (forced)** | **no (forced)** | no (keep progress) |
+
+With `DENSE_BACKEND="chroma"`, a full rebuild also removes `data/chroma_db`; the flat backend does not create that directory.
 
 On failure, `build_pipeline_index()` returns `False` and `incremental` exits with code 1.
 
@@ -389,24 +391,24 @@ On failure, `build_pipeline_index()` returns `False` and `incremental` exits wit
 
 - Default lock file `data/index_run.lock` (`INDEX_RUN_LOCK_PATH`); cross-process `flock`
 - **Incremental**: if another index run is active (scheduled launchd or manual full rebuild), log and **exit 0 skip** (scheduled jobs do not stack)
-- **Full rebuild**: if another run is active, **exit 1** (no concurrent sparse/chroma writes)
+- **Full rebuild**: if another run is active, **exit 1** (no concurrent sparse/vector writes)
 
 **Search service** (`everythingsearch/infra/app_service_control.py`):
 
 - **Full rebuild**: auto-stops the local search service before `build_pipeline_index` (port + process name contains `everythingsearch`; launchd bootout/bootstrap when plist exists), auto-restores on exit
-- **Incremental**: calls `restart_search_service` after writes to load new sparse/chroma
+- **Incremental**: calls `restart_search_service` after writes to load new sparse/vector data
 - If the service was not launchd-managed and cannot be restarted automatically, logs prompt manual `./scripts/run_app.sh start`
 
 > Full/incremental indexing now manages service stop/start automatically; optional `make stop` still reduces user traffic during long rebuilds (service is briefly unavailable while indexing runs).
 
 ### 4.5 `everythingsearch.incremental` — Incremental indexing
 
-SQLite table `file_index` tracks `(filepath, mtime, source_type)`:
+SQLite table `file_index` tracks `(filepath, mtime, size, source_type)`:
 
-- **New/modified files**: written via `build_pipeline_index()` to sparse DB and Chroma; modifications delete old chunks first  
-- **Deleted** (missing on disk): removed from sparse DB, Chroma, and state table  
+- **New/modified files**: written via `build_pipeline_index()` to the sparse DB and `embedding_cache.db`; modifications delete old chunks first
+- **Deleted** (missing on disk): removed from the sparse DB and state table; stale vectors are reclaimed by GC
 - **Unchanged**: skip  
-- **Dense-missing full fallback**: if full rebuild is triggered and `build_pipeline_index()` fails, the process **exits with code 1** (no silent success)
+- **Chroma fallback**: a missing Dense collection triggers a full rebuild; if that rebuild fails, the process **exits with code 1** (no silent success)
 
 **MWeb toggle**:
 
@@ -420,7 +422,7 @@ python -m everythingsearch.incremental --full   # full rebuild (see below)
 make index-full                                 # same
 ```
 
-**Full-rebuild CLI (v2.5.0 target; v2.4.0 supports `--full` only)**: by default wipes embedding / scan caches and derived indexes; advanced flags `--keep-embedding-cache`, `--keep-scan-cache`, `--keep-caches`, `--resume`, `--dry-run`. Semantics table in §4.4.1; operations in §6 “Full rebuild” and [INSTALL.en.md](INSTALL.en.md) §6.
+**Full-rebuild CLI**: by default wipes embedding / scan caches and derived indexes; advanced flags `--keep-embedding-cache`, `--keep-scan-cache`, `--keep-caches`, `--resume`, `--dry-run`. Semantics table in §4.4.1; operations in §6 “Full rebuild” and [INSTALL.en.md](INSTALL.en.md) §6.
 
 ```bash
 # or from repo root:
@@ -568,8 +570,6 @@ The search service is restored automatically when indexing succeeds; no manual `
 
 `--resume` is rejected when the checkpoint config fingerprint mismatches—drop `--resume` for a default clean rebuild. Use `caffeinate -i` to avoid sleep killing the job.
 
-> **Version note**: v2.5.0 docs describe this CLI; until that code ships, wipe behavior may still follow v2.4.0—check the startup log summary.
-
 ### Index Progress And Cost Hints
 
 Full rebuilds and incremental updates now print file scale, estimated index chunks, estimated input tokens, estimated remote embedding texts, and estimated duration before work starts. During long runs, progress is logged every 30 seconds with elapsed time, processed files, Sparse/Dense chunks written, embedding cache hits, remote embedding texts, estimated remaining time, and remaining tokens.
@@ -682,7 +682,7 @@ Change `TARGET_DIR`, then `python -m everythingsearch.incremental --full`.
 
 ### Different embedding model
 
-Set `EMBEDDING_MODEL` to a DashScope-supported name, then run a **default** `make index-full` (from v2.5.0, wipes the old embedding cache; v2.4.0 still keys cache by model and re-calls the API on misses). After a model change, do **not** use `--keep-embedding-cache` unless you know why.
+Set `EMBEDDING_MODEL` to a DashScope-supported name, then run a **default** `make index-full` (it wipes the old embedding cache and regenerates vectors). After a model change, do **not** use `--keep-embedding-cache` unless you know why.
 
 ### Cron / plist schedule
 

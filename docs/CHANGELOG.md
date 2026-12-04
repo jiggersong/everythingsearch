@@ -2,6 +2,80 @@
 
 [English](CHANGELOG.en.md) | [中文](CHANGELOG.md)
 
+## [2.6.0] - 2026-12-04
+
+> 本次版本聚焦三件事：**把索引占用降下来、把增量索引做稳、把搜索链路变得可观察**。默认稠密后端从 Chroma 切换为本地精确索引，并伴随一次索引格式升级；在同一份资料（5,935 个文件 / 61,697 个文档片段）上，索引与缓存从 **1.93 GiB 降到约 279 MiB（-85.6%）**，本地稠密召回从“近似”变为“精确”。
+
+### 亮点
+
+- **索引不再“吃硬盘”**：同一份资料，索引与缓存从 1.93 GiB 降到约 279 MiB；长期使用不再需要频繁清理 `data/`。
+- **搜索更快、更准**：本地稠密召回单次约 6 ms（旧 Chroma 约 500 ms），返回精确 Top-K，而不是近似结果。
+- **增量更稳**：解析失败不会再删掉旧索引；`rsync`/备份恢复这类“mtime 没变但内容变了”的文件也能识别。
+- **可观察、可维护**：搜索链路日志和请求耗时落盘；新增 `make index-gc`，一条命令完成缓存回收与数据库整理。
+
+### 解决了什么问题
+
+| 之前的痛点 | 现在的表现 |
+| --- | --- |
+| 索引/缓存占用大（实测 1.93 GiB），备份、换机、磁盘告警都难受 | 约 279 MiB（同一索引规模），约 -85.6% |
+| 向量库需要容量/墓碑/元数据维护，删文件后空间不回收 | 稠密索引是本地精确矩阵，向量只存一份；删文件即失效，不需要维护 ANN 结构 |
+| 增量修改/新增文件时逐 chunk 删除 FTS，文件一多就慢 | 按行定位删除，77 个 chunk 的文件从约 3.9 s 降到约 5 ms |
+| 解析失败会“先删旧索引”，文件可能直接搜不到 | 先读成功再删旧；失败保留旧索引，下一轮重试 |
+| `mtime` 不变但内容变了（rsync/备份恢复）会被漏掉 | mtime + size 双条件判断，旧状态库自动回填 |
+| 搜索链路日志看不到，慢查询无法定位 | `logs/app_info.log` + 访问日志耗时 |
+| 缓存/索引长期只增不减，缺少维护入口 | `make index-gc`（GC + VACUUM + FTS optimize） |
+
+### 新增与改进
+
+**更省的本地索引**
+- 稀疏索引不再重复保存一份分词正文；删除改为按行定位，`sparse_index.db` 387 → 138 MiB。
+- 稠密索引默认使用本地精确索引（`DENSE_BACKEND="flat"`），向量统一存放在 `embedding_cache.db`，服务启动时加载；Chroma 保留为可选回退（`DENSE_BACKEND="chroma"`）。
+- 向量缓存支持 float16 + 16 KB 页（`EMBED_VECTOR_STORAGE_FORMAT="blob_float16"`），解析缓存使用压缩存储；缓存占用从 589 MiB 降到约 123 MiB，解析缓存从 400 MiB 降到约 15 MiB。
+
+**更快、更准的本地搜索**
+- 稠密召回从近似 ANN 变为精确矩阵检索，Top-K 结果与旧版 A/B 重合 9–10/10；差异来自旧版近似漏召回。
+- source / 日期 / 路径过滤在本地索引上直接完成；日期区间过滤修复了旧版在 Chroma 下会报错的问题。
+
+**更稳的增量索引**
+- 先读后删：解析失败保留旧索引，状态库不更新，下一轮自动重试。
+- 变更检测加入 size；旧状态库 `size` 为空时自动回填。
+- 不再逐 chunk 删除 FTS；Sparse 删除失败不再只告警。
+- 新增 `make index-gc`：embedding cache GC + scan/sparse VACUUM + FTS optimize；默认 dry-run，`ARGS="--apply"` 执行（会短暂暂停服务）。
+
+**可观察性**
+- `everythingsearch` 的链路日志（QueryPlan / Recall / Fusion / 本地索引构建）落盘到 `logs/app_info.log`。
+- 访问日志增加请求耗时，便于定位慢查询。
+
+**配置与迁移**
+- 新增 `DENSE_BACKEND`（`flat` / `chroma`）和 `EMBED_VECTOR_STORAGE_FORMAT`（`blob_float16` / `blob_float32`）配置项。
+- 新增迁移脚本：`migrate_sparse_fts_contentless.py`、`migrate_embedding_cache_float16.py`、`rebuild_dense_from_cache.py`（Chroma 回退用）。
+- `INSTALL` / `README` 增加 SQLite ≥ 3.43 的硬性约束与自查命令；`install.sh` 在安装前强制检查。
+
+### 升级说明（从 2.5.8）
+
+1. **SQLite 版本**：需要 3.43+。自查：`python -c "import sqlite3; print(sqlite3.sqlite_version)"`；`install.sh` 会强制检查，手动安装请先确认。
+2. **稀疏索引格式升级**：旧版全文索引需要迁移，二选一：
+   - 停服务后运行 `./venv/bin/python scripts/migrate_sparse_fts_contentless.py --apply`（约 40 秒，不重新解析/embed）；
+   - 或直接 `make index-full` 重建。
+3. **向量格式（可选）**：想用 float16 省磁盘：
+   - 停服务，运行 `./venv/bin/python scripts/migrate_embedding_cache_float16.py --apply`；
+   - 把 `config.py` 的 `EMBED_VECTOR_STORAGE_FORMAT` 改为 `"blob_float16"`。
+   - 不迁移就保持 `"blob_float32"`，功能不受影响。
+4. **Chroma 目录**：默认不再创建 `data/chroma_db`；如果之前有，可在确认新索引正常后删除。切回 `DENSE_BACKEND="chroma"` 需要 `make index-full` 重建。
+5. **首次启动**：服务会从 `sparse_chunks` + `embedding_cache` 构建本地精确索引，约 0.5–1 秒；`/api/health` 的 `document_count` 仍为 61,697。
+
+### 兼容性与回滚
+
+- 迁移脚本都会先备份（`*.bak`）、校验数量/抽样后再替换；失败可用备份回滚。
+- 旧 `config.py` 可继续使用：`DENSE_BACKEND` / `EMBED_VECTOR_STORAGE_FORMAT` 缺省时分别回落到 `flat` / `blob_float32`；不迁移向量格式不影响功能。
+- 回滚到 2.5.8 的代码需要同时恢复索引格式（旧代码不认新的稀疏索引和本地稠密索引），建议用迁移前的备份，或用旧代码执行 `make index-full` 重建。
+
+### 验证
+
+- 392 项自动化测试通过。
+- 真实数据：5,935 个文件、61,697 个 chunk；索引 + 缓存 1,932 MiB → 278.8 MiB。
+- 4 条真实查询 + source/date/path/exact/filename 过滤回归通过；`/api/health` 200。
+
 ## [2.5.8] - 2026-11-30
 
 ### 稳定性（2026-11-20 服务不可用事故整改）

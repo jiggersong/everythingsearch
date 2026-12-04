@@ -177,8 +177,8 @@ curl -sG "http://127.0.0.1:8000/api/search" --data-urlencode "q=<关键词>" --d
 
 1. 文件是否仍在 `TARGET_DIR` 下、索引是否收录（见 [INSTALL.md](INSTALL.md) 第七节 SQL 自检）。
 2. CLI 是否因过短查询返回 `out_of_scope`——换更具体的问句，或改用 `GET /api/search`。
-3. 完整文件名（如 `报告.pdf`）需 **v2.3.5+**；旧版请升级或去掉扩展名再搜。
-4. 同一文件出现两条：旧索引 `file_id` 不一致，v2.3.5+ 已按路径去重，必要时全量重建索引。
+3. 完整文件名搜不到：确认文件已被索引（见 [INSTALL.md](INSTALL.md) 第七节 SQL 自检）；必要时改用不含扩展名的关键词。
+4. 同一文件出现两条：结果按物理路径聚合；若仍出现，执行 `make index-full` 重建索引。
 
 **延伸阅读：**
 

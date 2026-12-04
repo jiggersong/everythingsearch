@@ -16,7 +16,7 @@ description: >-
 - **直接搜索**：`GET /api/search`（向量 + 关键词混合，不经过大模型）
 - **自然语言搜索**：`POST /api/search/nl`（DashScope 意图识别 → 结构化检索，可触发「精确优先」路径）
 - **搜索结果智能解读**：`POST /api/search/interpret` 或 `/api/search/interpret/stream`（基于当前结果列表的短总结）
-- **读文本 / 下载 / 在 Finder 中揭示** 等与历史一致的能力
+- **读文本 / 下载 / 在 Finder 中揭示** 等能力
 
 设计细节与 Web 行为见仓库内 `docs/NL_SEARCH_AND_WEB_UI.md`；完整路由与配置见 `docs/PROJECT_MANUAL.md` 第 4.6 节。
 
@@ -32,7 +32,7 @@ BASE="http://127.0.0.1:8000"   # 按 config.HOST / config.PORT 或用户给出�
 
 ### 智能能力对 DashScope API Key 的依赖
 
-- **`GET /api/search`**：不调用生成式模型；仅需本地向量库已构建（嵌入阶段仍需要 Key 建索引）。
+- **`GET /api/search`**：不调用生成式模型；仅需本地向量索引已构建（嵌入阶段仍需要 Key 建索引）。
 - **`POST /api/search/nl`**、**`/api/search/interpret*`**：服务端需在 `config.py` 配置 **`MY_API_KEY`**。未配置时这些接口会返回业务错误（如 `MISSING_API_KEY`），Agent 应退化为 **`GET /api/search`** 完成检索。
 - 意图识别与解读会访问外网模型服务；默认限流见配置 `RATE_LIMIT_NL_PER_MIN`、`RATE_LIMIT_INTERPRET_PER_MIN`（常见默认各约每分钟每 IP 10 次，以 `everythingsearch/infra/settings.py` 为准）。
 

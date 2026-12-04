@@ -39,6 +39,9 @@ python3.11 -m venv venv || python3 -m venv venv
 ./venv/bin/pip install --upgrade pip
 ./venv/bin/pip install -r requirements/base.txt
 
+# 1.5) Verify SQLite >= 3.43 (required by FTS5 contentless_delete; install.sh enforces it too)
+./venv/bin/python -c "import sqlite3,sys; sys.exit(0 if sqlite3.sqlite_version_info >= (3,43) else 1)"
+
 # 2) Prepare config.py
 cp -n etc/config.example.py config.py
 
@@ -106,7 +109,7 @@ make index-full    # full reindex with scale/token estimates and 30s progress
 make start               # start the background search service
 ```
 
-**Full rebuild (v2.5.0 target)**: `make index-full` performs a **true full rebuild** by default—rebuilds sparse/chroma and **deletes** embedding and scan caches for a clean match with your config; a pre-run summary lists files to remove or keep. Use `--keep-embedding-cache`, `--keep-scan-cache`, or `--keep-caches` to save tokens or parse time; use `--resume --keep-caches` after interruption (resume always keeps both caches). See [INSTALL.en.md](docs/INSTALL.en.md) §6.
+**Full rebuild**: `make index-full` performs a **true full rebuild** by default—rebuilds the sparse index and vector data and **deletes** embedding and scan caches for a clean match with your config; a pre-run summary lists files to remove or keep. Use `--keep-embedding-cache`, `--keep-scan-cache`, or `--keep-caches` to save tokens or parse time; use `--resume --keep-caches` after interruption (resume always keeps both caches). See [INSTALL.en.md](docs/INSTALL.en.md) §6.
 
 ```bash
 make status            # status of launchd-managed app
@@ -140,7 +143,7 @@ After installation, complete these three system-level steps so the service can r
 | 2   | `[PROJECT_MANUAL.en.md](docs/PROJECT_MANUAL.en.md)`                                     | Technical reference manual        | Development, maintenance, customization                     | Architecture, module boundaries, config matrix, indexing/search flow, tuning and deployment                                     |
 | 3   | `[UI_DESIGN_APPLE_GOOGLE.en.md](docs/UI_DESIGN_APPLE_GOOGLE.en.md)`                     | Web UI design notes               | UI upkeep, HIG/Material alignment, accessibility and motion | Design principles and tokens; bilingual pages linked at the top                                                                 |
 | 4   | `[NL_SEARCH_AND_WEB_UI.en.md](docs/NL_SEARCH_AND_WEB_UI.en.md)`                         | NL search behavior notes          | Smart search integration, default fallback, API checks      | Intent route, interpretation route, `exact_focus`, rate limits, behavior without a key                                          |
-| 5   | `[SEARCH_ACCURACY_TECHNICAL_DESIGN.en.md](docs/SEARCH_ACCURACY_TECHNICAL_DESIGN.en.md)` | Accuracy technical design         | Reviewing the next search architecture rebuild              | FTS5, vector recall, RRF, remote rerank, file aggregation, benchmark plan, and implementation order                             |
+| 5   | `[SEARCH_ACCURACY_TECHNICAL_DESIGN.en.md](docs/SEARCH_ACCURACY_TECHNICAL_DESIGN.en.md)` | Accuracy technical design         | Understanding the current search architecture                | FTS5, flat exact vector recall, RRF, remote rerank, file aggregation, and benchmark metrics                                      |
 | 6   | `[OPENCLAW_INTEGRATION.md](docs/OPENCLAW_INTEGRATION.md)`                               | Agent integration guide           | Giving OpenClaw local search powers                         | Foolproof system prompt configuration, test commands, easy for beginners                                                        |
 | 7   | `[skills/everythingsearch-local/SKILL.md](skills/everythingsearch-local/SKILL.md)`      | Agent Skill (open source)         | Cursor / Claude Code integration with the local HTTP API    | Example calls for search and interpretation routes, base URL from `config.py`, safety and fallbacks; pairs with the manual §3.1 |
 

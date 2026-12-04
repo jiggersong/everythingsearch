@@ -39,6 +39,9 @@ python3.11 -m venv venv || python3 -m venv venv
 ./venv/bin/pip install --upgrade pip
 ./venv/bin/pip install -r requirements/base.txt
 
+# 1.5) 确认 SQLite >= 3.43（FTS5 contentless_delete 需要；install.sh 也会强制检查）
+./venv/bin/python -c "import sqlite3,sys; sys.exit(0 if sqlite3.sqlite_version_info >= (3,43) else 1)"
+
 # 2) 准备 config.py
 cp -n etc/config.example.py config.py
 
@@ -106,7 +109,7 @@ make index-full    # 全量重建索引（含规模/Token 预估与 30 秒进度
 make start               # 启动常驻搜索服务
 ```
 
-**全量重建（v2.5.0 目标行为）**：`make index-full` 默认**真·全量**——重建 sparse/chroma 并**删除** embedding 与 scan 缓存，保证与当前配置一致；启动前会打印将删除/保留的文件摘要。需省 Token 或解析时间时使用 `--keep-embedding-cache`、`--keep-scan-cache` 或 `--keep-caches`；中断续跑用 `--resume --keep-caches`（续跑强制保留两类缓存）。详见 [INSTALL.md](docs/INSTALL.md) 第六节。
+**全量重建**：`make index-full` 默认**真·全量**——重建 sparse 索引与向量数据，并**删除** embedding 与 scan 缓存，保证与当前配置一致；启动前会打印将删除/保留的文件摘要。需省 Token 或解析时间时使用 `--keep-embedding-cache`、`--keep-scan-cache` 或 `--keep-caches`；中断续跑用 `--resume --keep-caches`（续跑强制保留两类缓存）。详见 [INSTALL.md](docs/INSTALL.md) 第六节。
 
 ```bash
 make status            # 查看 launchd 托管服务状态
@@ -140,7 +143,7 @@ python -m everythingsearch search "你要搜的东西" --json
 | 2   | [PROJECT_MANUAL.md](docs/PROJECT_MANUAL.md)                                      | 技术参考手册      | 开发、维护、二次改造                            | 架构、模块边界、配置矩阵、索引/搜索流程、调优与部署                         |
 | 3   | [UI_DESIGN_APPLE_GOOGLE.md](docs/UI_DESIGN_APPLE_GOOGLE.md)                      | Web UI 设计说明 | 界面维护、HIG/Material 对齐、无障碍与动效           | 设计原则与设计令牌；中英文页顶互链                                  |
 | 4   | [NL_SEARCH_AND_WEB_UI.md](docs/NL_SEARCH_AND_WEB_UI.md)                          | NL 搜索行为说明   | 智能搜索联调、默认回退、接口核对                      | 意图接口、解读接口、`exact_focus`、限流、无 Key 时的行为              |
-| 5   | [SEARCH_ACCURACY_TECHNICAL_DESIGN.md](docs/SEARCH_ACCURACY_TECHNICAL_DESIGN.md)  | 准确率技术设计     | 检索架构重建设计评审                            | FTS5、向量召回、RRF、远端 Rerank、文件聚合、Benchmark 规划与实施路径     |
+| 5   | [SEARCH_ACCURACY_TECHNICAL_DESIGN.md](docs/SEARCH_ACCURACY_TECHNICAL_DESIGN.md)  | 准确率技术设计     | 了解当前检索架构                                | FTS5、NumPy flat 精确向量召回、RRF、远端 Rerank、文件聚合、Benchmark 指标 |
 | 6   | [OPENCLAW_INTEGRATION.zh-CN.md](docs/OPENCLAW_INTEGRATION.zh-CN.md)              | Agent 接入指南  | 给 OpenClaw 配置本地搜索能力                   | 傻瓜式的系统提示词配置向导、验证命令，一看就会                            |
 | 7   | [skills/everythingsearch-local/SKILL.md](skills/everythingsearch-local/SKILL.md) | Agent Skill | Cursor / Claude Code 等与本机 HTTP API 集成 | 各搜索与解读接口的调用示例、基址与 `config.py` 端口、安全与回退；与手册 §3.1 配套 |
 
